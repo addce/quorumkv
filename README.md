@@ -45,6 +45,8 @@ One of the servers is the leader. It writes a change to its log and sends it to 
 
 I tested the test as well, by planting five bugs, such as a leader that answers reads without asking the others. It found all five within two rounds.
 
+A full run of 20 rounds: 113 servers killed, 129 network cuts, 160,706 operations checked, 0 wrong answers.
+
 ## Performance
 
 Values of 100 bytes, every write flushed to disk before the answer, 5 seconds each. Everything ran on one laptop with WSL 2, so the three servers shared one disk.
@@ -53,13 +55,31 @@ Values of 100 bytes, every write flushed to disk before the answer, 5 seconds ea
 |---|---|---|---|---|---|
 | 1 | 1 | writes | 220 | 4.4 ms | 8.0 ms |
 | 1 | 50 | writes | 5,637 | 8.2 ms | 19.7 ms |
-| 3 | 1 | writes | 87 | 10.3 ms | 26.1 ms |
-| 3 | 50 | writes | 1,832 | 25.3 ms | 55.1 ms |
-| 3 | 50 | 90% reads | 2,793 | 18.3 ms | 30.0 ms |
+| 3 | 1 | writes | 162 | 5.9 ms | 10.0 ms |
+| 3 | 50 | writes | 3,695 | 13.0 ms | 20.6 ms |
+| 3 | 50 | 90% reads | 15,301 | 1.9 ms | 17.7 ms |
 
 One flush takes about 4 ms, so one client cannot get far. Fifty clients share the flushes.
 
 **When the leader dies**, writes work again after 170 ms (median of 20 crashes, longest 252 ms). No confirmed write was lost.
+
+### How reads became 5 times faster
+
+The first version did everything in one loop: receive, flush, send, answer. It was correct, but with 90% reads it reached only 2,793 requests per second. Every read waited for the flushes of the writes around it, on the leader and again on the followers, although a read needs no disk at all.
+
+Now a second goroutine flushes, and the loop goes on. That is only safe with three rules, and the tests fail when any one of them is broken:
+
+- A vote, or anything else that shows a new term, leaves the server only after it is on the disk.
+- A follower confirms an entry only when it is on the disk and known to be the same as the leader's.
+- The leader counts its own copy only when its own flush is done.
+
+| Three servers | Before | After | |
+|---|---|---|---|
+| 50 clients, 90% reads | 2,793/s | 15,301/s | 5.5x |
+| 50 clients, writes | 1,832/s | 3,695/s | 2.0x |
+| 1 client, writes | 87/s | 162/s | 1.9x |
+
+Writes gained too, because the leader and the followers now flush at the same time instead of one after the other.
 
 ## Try it
 
