@@ -1,5 +1,7 @@
 # QuorumKV
 
+[![test](https://github.com/addce/quorumkv/actions/workflows/test.yml/badge.svg)](https://github.com/addce/quorumkv/actions/workflows/test.yml)
+
 A replicated key-value store in Go. It keeps the same data on several machines with the Raft consensus algorithm, so it goes on working when one of them fails. No Raft library: the elections, the replication, the log and the snapshots are all in this repository.
 
 - **Correct under failure.** While clients worked, a test killed servers 120 times and cut the network 125 times. It checked 132,174 operations for linearizability and found 0 wrong answers.
