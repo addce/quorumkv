@@ -85,7 +85,7 @@ Writes gained too, because the leader and the followers now flush at the same ti
 
 ## Try it
 
-You need Go 1.22 or newer.
+You need Go 1.24 or newer.
 
 ```bash
 make run      # start a node on localhost:8100
@@ -105,6 +105,7 @@ curl -L -X PUT -d Madison localhost:8101/kv/city
 curl -L localhost:8103/kv/city
 make failover  # kill the leader again and again, and measure how long that hurts
 make chaos     # kill servers, cut the network, and check every answer
+make compare   # the same work for QuorumKV and etcd
 ```
 
 ## Limits

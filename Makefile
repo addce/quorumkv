@@ -1,4 +1,4 @@
-.PHONY: test run bench crash cluster status failover chaos
+.PHONY: test run bench crash cluster status failover chaos etcd compare
 
 # -race makes Go report two goroutines touching the same data without a lock. It is slow, so the
 # 1000 random runs of internal/raft, which has no goroutines, follow without it.
@@ -31,3 +31,11 @@ failover:
 # Kills servers and cuts the network while clients work, and checks every answer.
 chaos:
 	go run ./cmd/chaos $(ARGS)
+
+# Three etcd servers on ports 9101 to 9103. Downloads etcd the first time.
+etcd:
+	@bash scripts/etcd.sh
+
+# The same work for QuorumKV and etcd, in one table.
+compare:
+	@bash scripts/compare.sh

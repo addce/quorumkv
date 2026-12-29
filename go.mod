@@ -1,5 +1,5 @@
 module github.com/addce/quorumkv
 
-go 1.22
+go 1.24
 
 require github.com/anishathalye/porcupine v1.3.1

@@ -1,4 +1,8 @@
-// Command bench measures a running server:  go run ./cmd/bench -clients 50 -reads 90
+// Command bench measures a running server:
+//
+//	go run ./cmd/bench -clients 50 -reads 90
+//
+// With -etcd, it does exactly the same work with an etcd cluster, for a comparison.
 package main
 
 import (
@@ -22,39 +26,17 @@ func main() {
 	reads := flag.Int("reads", 90, "percent of requests that are reads")
 	keys := flag.Int("keys", 10_000, "number of different keys")
 	size := flag.Int("size", 100, "bytes per value")
+	etcd := flag.String("etcd", "", "addresses of an etcd cluster to test instead, separated by commas")
+	etcdConns := flag.Int("etcd-conns", 1, "connections to etcd, which all clients share; one was the fastest")
 	flag.Parse()
 
-	client := &http.Client{
-		Timeout:   5 * time.Second,
-		Transport: &http.Transport{MaxIdleConnsPerHost: *clients}, // keep connections open between requests
-	}
-	// In a cluster, talk to the leader directly instead of being redirected every time.
-	if resp, err := client.Get(*url + "/status"); err == nil {
-		var status struct {
-			LeaderAddr string `json:"leader_addr"`
-		}
-		if json.NewDecoder(resp.Body).Decode(&status) == nil && status.LeaderAddr != "" {
-			*url = "http://" + status.LeaderAddr
-		}
-		resp.Body.Close()
+	var send func(client int, write bool, key, value string) error
+	if *etcd != "" {
+		send = etcdSender(strings.Split(*etcd, ","), *etcdConns)
+	} else {
+		send = httpSender(*url, *clients)
 	}
 	value := strings.Repeat("x", *size)
-	send := func(method, key, body string) error {
-		req, err := http.NewRequest(method, *url+"/kv/"+key, strings.NewReader(body))
-		if err != nil {
-			return err
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		io.Copy(io.Discard, resp.Body)
-		if resp.StatusCode >= 400 {
-			return fmt.Errorf("%s: %s", method, resp.Status)
-		}
-		return nil
-	}
 
 	// Write every key once, so that reads always find something.
 	var filling sync.WaitGroup
@@ -63,8 +45,8 @@ func main() {
 		go func() {
 			defer filling.Done()
 			for i := c; i < *keys; i += *clients {
-				if err := send("PUT", fmt.Sprint("key", i), value); err != nil {
-					log.Fatalf("cannot fill the server: %v\nIs it running? Start it with: make run", err)
+				if err := send(c, true, fmt.Sprint("key", i), value); err != nil {
+					log.Fatalf("cannot fill the server: %v\nIs it running?", err)
 				}
 			}
 		}()
@@ -86,12 +68,9 @@ func main() {
 			defer wg.Done()
 			r := &results[c]
 			for time.Now().Before(end) {
-				method, body := "GET", ""
-				if rand.IntN(100) >= *reads {
-					method, body = "PUT", value
-				}
+				write, key := rand.IntN(100) >= *reads, fmt.Sprint("key", rand.IntN(*keys))
 				t := time.Now()
-				if err := send(method, fmt.Sprint("key", rand.IntN(*keys)), body); err != nil {
+				if err := send(c, write, key, value); err != nil {
 					r.errors++
 					continue
 				}
@@ -117,4 +96,42 @@ func main() {
 	fmt.Printf("requests/s  %.0f\n", float64(len(all))/took.Seconds())
 	fmt.Printf("latency     p50 %v   p99 %v   max %v\n", at(0.50), at(0.99), at(1))
 	fmt.Printf("errors      %d\n", failed)
+}
+
+// httpSender returns a function that sends one request to QuorumKV.
+func httpSender(url string, clients int) func(client int, write bool, key, value string) error {
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{MaxIdleConnsPerHost: clients}, // keep connections open between requests
+	}
+	// In a cluster, talk to the leader directly instead of being redirected every time.
+	if resp, err := client.Get(url + "/status"); err == nil {
+		var status struct {
+			LeaderAddr string `json:"leader_addr"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&status) == nil && status.LeaderAddr != "" {
+			url = "http://" + status.LeaderAddr
+		}
+		resp.Body.Close()
+	}
+	return func(_ int, write bool, key, value string) error {
+		method, body := "GET", ""
+		if write {
+			method, body = "PUT", value
+		}
+		req, err := http.NewRequest(method, url+"/kv/"+key, strings.NewReader(body))
+		if err != nil {
+			return err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, resp.Body)
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("%s: %s", method, resp.Status)
+		}
+		return nil
+	}
 }
