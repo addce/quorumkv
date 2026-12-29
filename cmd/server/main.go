@@ -17,9 +17,16 @@ import (
 
 func main() {
 	addr := flag.String("addr", "localhost:8100", "address to listen on")
+	dir := flag.String("data", "data", "folder for the log and the snapshot")
+	fsync := flag.Bool("fsync", true, "wait for the disk on every write; false is faster but can lose data in a power failure")
+	snapshotBytes := flag.Int64("snapshot-bytes", 64<<20, "log size that triggers a snapshot")
 	flag.Parse()
 
-	srv := &http.Server{Addr: *addr, Handler: server.New(store.New()), ReadHeaderTimeout: 5 * time.Second}
+	kv, err := store.Open(*dir, store.Options{NoFsync: !*fsync, SnapshotBytes: *snapshotBytes})
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv := &http.Server{Addr: *addr, Handler: server.New(kv), ReadHeaderTimeout: 5 * time.Second}
 
 	// Ctrl+C: stop taking new requests, finish the running ones, then exit.
 	stopped, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -38,5 +45,8 @@ func main() {
 		log.Fatal(err)
 	}
 	<-done
+	if err := kv.Close(); err != nil {
+		log.Fatal(err)
+	}
 	log.Print("stopped")
 }
