@@ -161,7 +161,8 @@ func TestMinorityCannotElect(t *testing.T) {
 }
 
 // Random crashes, restarts, network cuts and lost messages. handle checks after every single
-// step that no term has two leaders, and that all nodes apply the same changes in the same order.
+// step that no term has two leaders, that all nodes apply the same changes in the same order, and
+// that no read misses an earlier write.
 // In the end everything works again, and a new change must reach every node.
 func TestRandomFailures(t *testing.T) {
 	runs := 1000
@@ -188,7 +189,9 @@ func TestRandomFailures(t *testing.T) {
 			}
 			for range c.random.IntN(8) {
 				c.propose()
-				c.run(1 + c.random.IntN(8))
+				c.run(1 + c.random.IntN(4))
+				c.read()
+				c.run(1 + c.random.IntN(4))
 			}
 		}
 		c.dropRate, c.group = 0, map[int]int{}
@@ -354,5 +357,35 @@ func TestSentEntriesNeverChange(t *testing.T) {
 		if e.Term != before[i].Term || string(e.Data) != string(before[i].Data) {
 			t.Fatalf("a message that was already sent changed from %v to %v", before, sent.Entries)
 		}
+	}
+}
+
+func TestReadNeedsAMajority(t *testing.T) {
+	c := newCluster(t, 3, 1)
+	c.mustAgree(200)
+	old := c.leader()
+	c.read()
+	c.run(10)
+	if c.readsDone != 1 {
+		t.Fatalf("%d reads done; want 1", c.readsDone)
+	}
+
+	// Cut off the leader. It does not notice, but its reads must not succeed any more.
+	c.group[old.ID()] = 1
+	c.read()
+	c.run(300)
+	if old.State() != Leader || c.readsDone != 1 {
+		t.Fatalf("the old leader is %v and %d reads are done; want leader and still 1", old.State(), c.readsDone)
+	}
+}
+
+func TestLargeEntriesTravelInSeveralMessages(t *testing.T) {
+	c := newCluster(t, 3, 1)
+	leader := c.mustElect(200)
+	for range 10 {
+		leader.Propose(make([]byte, maxBytes/2))
+	}
+	if entries := len(leader.Ready().Messages[0].Entries); entries != 2 {
+		t.Fatalf("%d entries of half the limit in one message; want 2", entries)
 	}
 }

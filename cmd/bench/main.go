@@ -2,6 +2,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -27,6 +28,16 @@ func main() {
 		Timeout:   5 * time.Second,
 		Transport: &http.Transport{MaxIdleConnsPerHost: *clients}, // keep connections open between requests
 	}
+	// In a cluster, talk to the leader directly instead of being redirected every time.
+	if resp, err := client.Get(*url + "/status"); err == nil {
+		var status struct {
+			LeaderAddr string `json:"leader_addr"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&status) == nil && status.LeaderAddr != "" {
+			*url = "http://" + status.LeaderAddr
+		}
+		resp.Body.Close()
+	}
 	value := strings.Repeat("x", *size)
 	send := func(method, key, body string) error {
 		req, err := http.NewRequest(method, *url+"/kv/"+key, strings.NewReader(body))
@@ -46,11 +57,19 @@ func main() {
 	}
 
 	// Write every key once, so that reads always find something.
-	for i := range *keys {
-		if err := send("PUT", fmt.Sprint("key", i), value); err != nil {
-			log.Fatalf("cannot fill the server: %v\nIs it running? Start it with: make run", err)
-		}
+	var filling sync.WaitGroup
+	for c := range *clients {
+		filling.Add(1)
+		go func() {
+			defer filling.Done()
+			for i := c; i < *keys; i += *clients {
+				if err := send("PUT", fmt.Sprint("key", i), value); err != nil {
+					log.Fatalf("cannot fill the server: %v\nIs it running? Start it with: make run", err)
+				}
+			}
+		}()
 	}
+	filling.Wait()
 
 	// One goroutine per client. Each has its own slices, so they need no lock.
 	type result struct {

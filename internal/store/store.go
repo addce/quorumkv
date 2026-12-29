@@ -73,7 +73,7 @@ func Open(dir string, options Options) (*Store, error) {
 	}
 	fromSnapshot, replayed := s.seq, 0
 	l, dropped, err := wal.Open(filepath.Join(dir, "log"), !options.NoFsync, func(payload []byte) error {
-		c, err := decode(payload)
+		c, err := DecodeCommand(payload)
 		if err != nil {
 			return err
 		}
@@ -179,7 +179,7 @@ func (s *Store) commit(batch []Command) ([]bool, error) {
 func (s *Store) writeLog(batch []Command) error {
 	payloads := make([][]byte, len(batch))
 	for i, c := range batch {
-		payloads[i] = c.encode()
+		payloads[i] = c.Encode()
 	}
 	return s.log.Append(payloads...)
 }
@@ -201,10 +201,8 @@ func (s *Store) apply(c Command) bool {
 	_, existed := s.data[c.Key]
 	switch c.Op {
 	case OpPut:
-		// TODO 1a: store c.Value under c.Key.
-			s.data[c.Key] = c.Value
+		s.data[c.Key] = c.Value
 	case OpDelete:
-		// TODO 1b: delete c.Key.
 		delete(s.data, c.Key)
 	}
 	return existed

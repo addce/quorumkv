@@ -24,6 +24,15 @@ type cluster struct {
 	committed []Entry     // committed[i] is the entry that the first node applied at index i+1
 	applied   map[int]int // how many entries each running node applied since its start
 	proposals int
+	reads     []read
+	readsDone int
+}
+
+type read struct {
+	node  *Node
+	term  uint64
+	round uint64
+	must  int // how many entries were committed when the read started
 }
 
 type disk struct {
@@ -102,7 +111,19 @@ func (c *cluster) run(ticks int) {
 	}
 }
 
-// handle does what the node wants, and checks the two most important rules of Raft.
+// read starts a read on every node that thinks it is the leader.
+func (c *cluster) read() {
+	for _, id := range c.ids {
+		if n := c.nodes[id]; n != nil {
+			if round, ok := n.RequestRead(); ok {
+				c.reads = append(c.reads, read{n, n.Term(), round, len(c.committed)})
+				c.handle(n)
+			}
+		}
+	}
+}
+
+// handle does what the node wants, and checks the three most important rules.
 func (c *cluster) handle(n *Node) {
 	c.t.Helper()
 	r := n.Ready()
@@ -144,6 +165,18 @@ func (c *cluster) handle(n *Node) {
 				c.seed, c.now, e.Index, n.ID(), e.Data, e.Term, first.Data, first.Term)
 		}
 	}
+	// Rule 3: a read sees every write that was committed anywhere before the read started.
+	c.reads = slices.DeleteFunc(c.reads, func(q read) bool {
+		if q.node != n || q.term != n.Term() || r.ReadRound < q.round {
+			return q.node == n && q.term != n.Term() // the leader changed; the client has to ask again
+		}
+		if c.applied[n.ID()] < q.must {
+			c.t.Fatalf("seed %d, tick %d: a read on node %d sees %d entries, but %d were committed before it",
+				c.seed, c.now, n.ID(), c.applied[n.ID()], q.must)
+		}
+		c.readsDone++
+		return true
+	})
 }
 
 // leader returns the leader that all running nodes of its group agree on, or nil.

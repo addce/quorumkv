@@ -12,7 +12,10 @@
 // thousands of crashes and network failures in a second, and repeat any of them exactly.
 package raft
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 type State int
 
@@ -58,6 +61,9 @@ type Message struct {
 	// AppendReply: if OK, the follower's log is the same as the leader's up to Match.
 	// If not, the leader should try again with entries from Match+1.
 	Match uint64
+
+	// Append and AppendReply: the reply repeats the number, see RequestRead.
+	Round uint64
 }
 
 func (m Message) String() string {
@@ -72,8 +78,11 @@ type Entry struct {
 	Data  []byte
 }
 
-// maxEntries is the largest number of entries in one message.
-const maxEntries = 1024
+// One message has at most maxEntries entries, and stops after maxBytes of data.
+const (
+	maxEntries = 1024
+	maxBytes   = 1 << 20
+)
 
 // HardState is what a node must remember after a crash, together with its log. If it forgot its
 // vote, it could vote twice in one term, and that term could get two leaders.
@@ -112,6 +121,10 @@ type Node struct {
 	next  map[int]uint64 // leader only: the next entry to send to each follower
 	match map[int]uint64 // leader only: each follower's log equals this one up to here
 
+	round     uint64         // leader only: counts the calls of RequestRead
+	roundSent uint64         // the last round that was sent to everyone
+	acked     map[int]uint64 // the last round each follower has answered
+
 	saved      HardState // the last state given out by Ready
 	savedIndex uint64    // the last entry given out by Ready to be saved
 	applied    uint64    // the last entry given out by Ready to be applied
@@ -132,6 +145,9 @@ func (n *Node) ID() int      { return n.config.ID }
 func (n *Node) Term() uint64 { return n.term }
 func (n *Node) State() State { return n.state }
 
+// Committed is the index of the last entry that can never change.
+func (n *Node) Committed() uint64 { return n.committed }
+
 // Leader returns the leader of the current term, or None if this node does not know one.
 func (n *Node) Leader() int { return n.leader }
 
@@ -141,6 +157,7 @@ func (n *Node) Leader() int { return n.leader }
 //  2. If there are Entries, delete all saved entries from Entries[0].Index on, and save these.
 //  3. Send Messages.
 //  4. Apply Committed to the data, in order.
+//  5. Answer the reads up to ReadRound, see RequestRead.
 //
 // The order matters. A vote or an entry must be on the disk before anyone hears about it.
 type Ready struct {
@@ -149,6 +166,7 @@ type Ready struct {
 	Entries   []Entry
 	Messages  []Message
 	Committed []Entry
+	ReadRound uint64
 }
 
 func (n *Node) Ready() Ready {
@@ -156,10 +174,11 @@ func (n *Node) Ready() Ready {
 	// they all travel in one message.
 	if n.state == Leader {
 		for _, peer := range n.config.Peers {
-			if n.next[peer] <= n.lastIndex() {
+			if n.next[peer] <= n.lastIndex() || n.roundSent < n.round {
 				n.sendAppend(peer)
 			}
 		}
+		n.roundSent = n.round
 	}
 	state := HardState{Term: n.term, VotedFor: n.votedFor}
 	r := Ready{
@@ -168,6 +187,7 @@ func (n *Node) Ready() Ready {
 		Entries:   n.entries(n.savedIndex+1, n.lastIndex()),
 		Messages:  n.outbox,
 		Committed: n.entries(n.applied+1, n.committed),
+		ReadRound: n.confirmedRound(),
 	}
 	n.saved = state
 	n.savedIndex = n.lastIndex()
@@ -185,6 +205,36 @@ func (n *Node) Propose(data []byte) (index, term uint64, ok bool) {
 	}
 	n.appendToOwnLog(data)
 	return n.lastIndex(), n.term, true
+}
+
+// RequestRead prepares a read that is guaranteed to see every write confirmed before it.
+//
+// A leader cannot just read its own data. It may be cut off from the others, who elected a new
+// leader and accepted newer writes. So it first asks everyone, and a majority must answer that it
+// is still their leader. When Ready returns a ReadRound of at least round, that has happened, and
+// the data with all of Committed applied is new enough.
+//
+// ok is false if this node is not the leader, or if it is so new that it does not know yet which
+// entries are committed. Many reads can share one round.
+func (n *Node) RequestRead() (round uint64, ok bool) {
+	if n.state != Leader || n.termAt(n.committed) != n.term {
+		return 0, false
+	}
+	n.round++
+	return n.round, true
+}
+
+// confirmedRound is the last round that a majority has answered, counting this node.
+func (n *Node) confirmedRound() uint64 {
+	if n.state != Leader {
+		return 0
+	}
+	rounds := []uint64{n.round}
+	for _, peer := range n.config.Peers {
+		rounds = append(rounds, n.acked[peer])
+	}
+	slices.Sort(rounds)
+	return rounds[len(rounds)-n.majority()]
 }
 
 // Tick must be called at a steady pace, for example every 10 ms.
@@ -295,6 +345,8 @@ func (n *Node) checkVotes() {
 	n.elapsed = 0
 	n.next = map[int]uint64{}
 	n.match = map[int]uint64{}
+	n.acked = map[int]uint64{}
+	n.round, n.roundSent = 0, 0
 	for _, peer := range n.config.Peers {
 		n.next[peer] = n.lastIndex() + 1 // a guess; a follower that misses entries will say so
 	}
@@ -312,12 +364,17 @@ func (n *Node) appendToOwnLog(data []byte) {
 // sendAppend sends a follower the entries it does not have yet. With none, it is a heartbeat.
 func (n *Node) sendAppend(peer int) {
 	prev := n.next[peer] - 1
-	last := min(n.lastIndex(), prev+maxEntries)
+	last, bytes := prev, 0
+	for last < n.lastIndex() && last < prev+maxEntries && bytes < maxBytes {
+		last++
+		bytes += len(n.log[last].Data)
+	}
 	n.send(Message{
 		Type: Append, To: peer,
 		PrevIndex: prev, PrevTerm: n.termAt(prev),
 		Entries: n.entries(prev+1, last),
 		Commit:  n.committed,
+		Round:   n.round,
 	})
 	// Expect that they arrive, so that the next message does not repeat them. If this message is
 	// lost, the follower refuses the next one, and handleAppendReply goes back.
@@ -333,10 +390,8 @@ func (n *Node) handleAppend(m Message) {
 
 	// Accept the entries only if the entry before them is the same as the leader's. That entry was
 	// accepted by the same rule, and so on back to the start. So the whole log is the same.
-	// TODO 2: refuse if the entry m.PrevIndex is missing here, or if it has another term than m.PrevTerm.
-		refuse := m.PrevIndex > n.lastIndex() || n.termAt(m.PrevIndex) != m.PrevTerm
-	if refuse {
-		n.send(Message{Type: AppendReply, To: m.From, Match: n.lastPossibleMatch(m.PrevIndex)})
+	if m.PrevIndex > n.lastIndex() || n.termAt(m.PrevIndex) != m.PrevTerm {
+		n.send(Message{Type: AppendReply, To: m.From, Match: n.lastPossibleMatch(m.PrevIndex), Round: m.Round})
 		return
 	}
 	for i, e := range m.Entries {
@@ -354,7 +409,7 @@ func (n *Node) handleAppend(m Message) {
 	}
 	last := m.PrevIndex + uint64(len(m.Entries)) // after last, this log may still differ from the leader's
 	n.committed = max(n.committed, min(m.Commit, last))
-	n.send(Message{Type: AppendReply, To: m.From, OK: true, Match: last})
+	n.send(Message{Type: AppendReply, To: m.From, OK: true, Match: last, Round: m.Round})
 }
 
 // lastPossibleMatch is where the leader should try next after the entry at prev did not fit.
@@ -374,6 +429,7 @@ func (n *Node) handleAppendReply(m Message) {
 	if n.state != Leader {
 		return
 	}
+	n.acked[m.From] = max(n.acked[m.From], m.Round) // even a refusal says "you are my leader"
 	if !m.OK {
 		// Go back, but never behind what the follower confirmed: replies can arrive late.
 		// Ready sends the entries again.
@@ -399,10 +455,7 @@ func (n *Node) checkCommit() {
 		// The entry must also be from this term. An older entry can be on a majority and still be
 		// replaced by a later leader (figure 8 in the paper). Once an entry of this term is
 		// committed, everything before it is safe too.
-		//
-		// TODO 3: is this entry committed?
-		isCommitted := copies >= n.majority() && n.termAt(index) == n.term
-		if isCommitted {
+		if copies >= n.majority() && n.termAt(index) == n.term {
 			n.committed = index
 			return
 		}
@@ -418,7 +471,7 @@ func (n *Node) becomeFollower(term uint64) {
 	n.votedFor = None // a new term, a new vote
 	n.leader = None
 	n.votes = nil
-	n.next, n.match = nil, nil
+	n.next, n.match, n.acked = nil, nil, nil
 }
 
 // resetTimer picks a new random timeout. If all nodes waited equally long, they would all start

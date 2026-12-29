@@ -10,7 +10,7 @@ It keeps the same data on several machines with the Raft consensus algorithm, so
 - [x] Write-ahead log and snapshots: survive a crash
 - [x] Raft leader election, tested in a simulated network
 - [x] Raft log replication, tested in a simulated network
-- [ ] Three real servers
+- [x] Three real servers, with reads that are never out of date
 - [ ] Fault tests: kill nodes and cut the network, then check every read and write with Porcupine
 - [ ] Shared rate limits and cache for [H-1B Job Copilot](https://github.com/addce/h1b-copilot)
 - [ ] Comparison with etcd
@@ -25,9 +25,17 @@ Waiting for the disk is slow, so all clients that wait at the same moment share 
 
 `make crash` kills the server again and again while 20 clients write to it, and checks that no confirmed write is lost.
 
+## How three servers work together
+
+One of the servers is the leader. It writes a change to its log and sends it to the others. As soon as two of the three have it on disk, the change is safe, and the client gets its answer. If the leader dies, the other two elect a new one, which has every confirmed change.
+
+- **Any server can be asked.** A follower redirects the client to the leader.
+- **Reads are never out of date.** A leader that is cut off from the others may not know that there is a new one. So before it answers a read, a majority has to confirm that it still leads. Many reads share one such check.
+- **One goroutine owns everything.** The Raft state, the disk and the data belong to a single loop, so this part has no locks. Requests that arrive while it waits for the disk share the next flush.
+
 ## How Raft is tested
 
-`internal/raft` has no clock, network or disk of its own. It only reacts to ticks and messages. So the tests can run it in a simulated network that crashes nodes, cuts connections, and loses and reorders messages. After every single step they check two rules: no term has two leaders, and all nodes apply the same changes in the same order. A failed run prints its seed, and the same seed repeats it exactly.
+`internal/raft` has no clock, network or disk of its own. It only reacts to ticks and messages. So the tests can run it in a simulated network that crashes nodes, cuts connections, and loses and reorders messages. After every single step they check three rules: no term has two leaders, all nodes apply the same changes in the same order, and no read misses an earlier write. A failed run prints its seed, and the same seed repeats it exactly.
 
 ## Performance
 
@@ -50,5 +58,21 @@ curl -X PUT -d Madison localhost:8100/kv/city
 curl localhost:8100/kv/city
 make bench    # in a second terminal
 make test
-make crash    # stop "make run" with Ctrl+C at any time; the data is still there
+make crash     # kill the server again and again; no confirmed write is lost
 ```
+
+Three servers:
+
+```bash
+make cluster   # ports 8101 to 8103
+make status    # in a second terminal: who is the leader?
+curl -L -X PUT -d Madison localhost:8101/kv/city
+curl -L localhost:8103/kv/city
+make failover  # kill the leader again and again, and measure how long that hurts
+```
+
+## Limits
+
+- The log of a replicated server is never shortened yet, so a restart takes longer over time.
+- The list of servers is fixed.
+- The servers trust each other, so they belong in a private network.

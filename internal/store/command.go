@@ -21,7 +21,8 @@ type Command struct {
 	Value string
 }
 
-func (c Command) encode() []byte {
+// Encode turns the command into bytes for the log.
+func (c Command) Encode() []byte {
 	buf := make([]byte, 0, 8+1+binary.MaxVarintLen64+len(c.Key)+len(c.Value))
 	buf = binary.LittleEndian.AppendUint64(buf, c.Seq)
 	buf = append(buf, byte(c.Op))
@@ -30,7 +31,8 @@ func (c Command) encode() []byte {
 	return append(buf, c.Value...)
 }
 
-func decode(b []byte) (Command, error) {
+// DecodeCommand is the opposite of Encode.
+func DecodeCommand(b []byte) (Command, error) {
 	bad := errors.New("store: unreadable command")
 	if len(b) < 9 {
 		return Command{}, bad

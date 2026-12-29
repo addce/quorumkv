@@ -56,7 +56,7 @@ func (s *Store) writeSnapshot(path string) error {
 	w.Write(wal.AppendRecord(nil, header))
 	var buf []byte
 	for key, value := range s.data {
-		buf = wal.AppendRecord(buf[:0], Command{Op: OpPut, Key: key, Value: value}.encode())
+		buf = wal.AppendRecord(buf[:0], Command{Op: OpPut, Key: key, Value: value}.Encode())
 		w.Write(buf) // Flush reports any error of the earlier writes
 	}
 	if err := w.Flush(); err != nil {
@@ -87,7 +87,7 @@ func (s *Store) loadSnapshot() error {
 		if err != nil {
 			return fmt.Errorf("store: the snapshot is damaged at key %d of %d: %w", i+1, keys, err)
 		}
-		c, err := decode(payload)
+		c, err := DecodeCommand(payload)
 		if err != nil {
 			return err
 		}

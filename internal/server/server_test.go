@@ -1,12 +1,14 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/addce/quorumkv/internal/replica"
 	"github.com/addce/quorumkv/internal/store"
 )
 
@@ -17,20 +19,34 @@ func newServer(t *testing.T) http.Handler {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	return New(s)
+	return New(Single{s})
 }
 
-// brokenDisk is a store whose writes fail.
-type brokenDisk struct{}
+// broken is a store where everything fails with the same error.
+type broken struct{ err error }
 
-func (brokenDisk) Get(string) (string, bool)   { return "", false }
-func (brokenDisk) Put(string, string) error    { return errors.New("disk full") }
-func (brokenDisk) Delete(string) (bool, error) { return false, errors.New("disk full") }
+func (b broken) Get(context.Context, string) (string, bool, error) { return "", false, b.err }
+func (b broken) Put(context.Context, string, string) error         { return b.err }
+func (b broken) Delete(context.Context, string) (bool, error)      { return false, b.err }
 
-func TestFailedWriteIsNotReportedAsSuccess(t *testing.T) {
-	for _, method := range []string{"PUT", "DELETE"} {
-		if w := call(New(brokenDisk{}), method, "/kv/city", "x"); w.Code != 500 {
-			t.Errorf("%s: got %d; want 500", method, w.Code)
+func TestErrors(t *testing.T) {
+	for _, test := range []struct {
+		err    error
+		status int
+	}{
+		{errors.New("disk full"), 500},
+		{replica.ErrNoLeader, 503},
+		{replica.ErrUnknown, 504},
+		{replica.NotLeader{Addr: "other:1"}, 307},
+	} {
+		for _, method := range []string{"GET", "PUT", "DELETE"} {
+			w := call(New(broken{test.err}), method, "/kv/a%2Fb", "x")
+			if w.Code != test.status {
+				t.Errorf("%s with %v: got %d; want %d", method, test.err, w.Code, test.status)
+			}
+			if location := w.Header().Get("Location"); test.status == 307 && location != "http://other:1/kv/a%2Fb" {
+				t.Errorf("%s: redirect to %q", method, location)
+			}
 		}
 	}
 }
