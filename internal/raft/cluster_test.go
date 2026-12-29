@@ -18,6 +18,7 @@ type cluster struct {
 	now      int
 	flying   []flight
 	dropRate float64
+	slowest  int            // a write to a disk takes up to this many ticks
 	group    map[int]int    // nodes with different groups cannot talk to each other
 	leaders  map[uint64]int // term -> the leader seen in that term
 
@@ -35,9 +36,30 @@ type read struct {
 	must  int // how many entries were committed when the read started
 }
 
+// disk is slow, and one write waits for the one before it.
 type disk struct {
 	state   HardState
 	entries []Entry
+	writes  []write
+}
+
+type write struct {
+	done  int // tick
+	ready Ready
+}
+
+// save makes the first count records of r permanent: the state, then one entry after the other.
+func (d *disk) save(r Ready, count int) {
+	if r.Save && count > 0 {
+		d.state = r.State
+		count--
+	}
+	for _, e := range r.Entries[:min(count, len(r.Entries))] {
+		if int(e.Index) > len(d.entries)+1 {
+			panic(fmt.Sprintf("saves entry %d, but the disk ends at %d", e.Index, len(d.entries)))
+		}
+		d.entries = append(d.entries[:e.Index-1:e.Index-1], e)
+	}
 }
 
 type flight struct {
@@ -49,7 +71,7 @@ func newCluster(t *testing.T, size int, seed uint64) *cluster {
 	c := &cluster{
 		t: t, seed: seed, random: rand.New(rand.NewPCG(seed, 0)),
 		nodes: map[int]*Node{}, disk: map[int]*disk{}, group: map[int]int{}, leaders: map[uint64]int{},
-		applied: map[int]int{},
+		applied: map[int]int{}, slowest: 3,
 	}
 	for id := 1; id <= size; id++ {
 		c.ids = append(c.ids, id)
@@ -80,7 +102,20 @@ func (c *cluster) propose() {
 	}
 }
 
-func (c *cluster) crash(id int) { delete(c.nodes, id) }
+// crash stops a node. What it was writing is lost, or done, or done in part.
+func (c *cluster) crash(id int) {
+	delete(c.nodes, id)
+	d := c.disk[id]
+	for _, w := range d.writes {
+		all := len(w.ready.Entries) + 1
+		count := c.random.IntN(all + 1)
+		d.save(w.ready, count)
+		if count < all {
+			break
+		}
+	}
+	d.writes = nil
+}
 
 // run lets time pass: every node ticks, and messages arrive after 1 to 3 ticks, or never.
 func (c *cluster) run(ticks int) {
@@ -91,6 +126,7 @@ func (c *cluster) run(ticks int) {
 			if n := c.nodes[id]; n != nil {
 				n.Tick()
 				c.handle(n)
+				c.finishWrites(n)
 			}
 		}
 		arrived := []Message{}
@@ -111,6 +147,27 @@ func (c *cluster) run(ticks int) {
 	}
 }
 
+func (c *cluster) finishWrites(n *Node) {
+	c.t.Helper()
+	d := c.disk[n.ID()]
+	for len(d.writes) > 0 && d.writes[0].done <= c.now {
+		r := d.writes[0].ready
+		d.writes = d.writes[1:]
+		d.save(r, len(r.Entries)+1)
+		c.send(r.AfterSave)
+		n.Saved(r)
+		c.handle(n)
+	}
+}
+
+func (c *cluster) send(messages []Message) {
+	for _, m := range messages {
+		if c.random.Float64() >= c.dropRate {
+			c.flying = append(c.flying, flight{c.now + 1 + c.random.IntN(3), m})
+		}
+	}
+}
+
 // read starts a read on every node that thinks it is the leader.
 func (c *cluster) read() {
 	for _, id := range c.ids {
@@ -127,21 +184,14 @@ func (c *cluster) read() {
 func (c *cluster) handle(n *Node) {
 	c.t.Helper()
 	r := n.Ready()
-	d := c.disk[n.ID()]
-	if r.Save {
-		d.state = r.State
-	}
-	if len(r.Entries) > 0 {
-		first := int(r.Entries[0].Index)
-		if first > len(d.entries)+1 {
-			c.t.Fatalf("seed %d: node %d saves entry %d, but its disk ends at %d", c.seed, n.ID(), first, len(d.entries))
+	c.send(r.Messages)
+	if r.NeedsDisk() {
+		d := c.disk[n.ID()]
+		done := c.now + c.random.IntN(c.slowest+1)
+		if len(d.writes) > 0 {
+			done = max(done, d.writes[len(d.writes)-1].done)
 		}
-		d.entries = append(slices.Clone(d.entries[:first-1]), r.Entries...)
-	}
-	for _, m := range r.Messages {
-		if c.random.Float64() >= c.dropRate {
-			c.flying = append(c.flying, flight{c.now + 1 + c.random.IntN(3), m})
-		}
+		d.writes = append(d.writes, write{done, r})
 	}
 
 	// Rule 1: a term has at most one leader.

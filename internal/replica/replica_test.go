@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/addce/quorumkv/internal/raft"
-	"github.com/addce/quorumkv/internal/store"
 )
 
 // group runs several replicas in this process, connected by real HTTP.
@@ -243,26 +242,49 @@ func (r *recorder) send(m raft.Message) { r.sent = append(r.sent, m) }
 
 // A vote that is not on the disk must not be sent. After a crash the server would forget it,
 // vote again in the same term, and that term could get two leaders.
-func TestNothingIsSentIfTheDiskFails(t *testing.T) {
+func TestNoVoteIsSentIfTheDiskFails(t *testing.T) {
 	d, _, _, err := openDisk(t.TempDir(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	d.log.Close() // from now on, every write fails
 	sent := &recorder{}
-	r := &Replica{disk: d, network: sent, data: map[string]string{}}
-	err = r.handle(raft.Ready{
+	r := &Replica{network: sent, toDisk: make(chan []raft.Ready, 1), saved: make(chan saved, 1)}
+	r.handle(raft.Ready{
 		Save: true, State: raft.HardState{Term: 5, VotedFor: 2},
-		Messages:  []raft.Message{{Type: raft.VoteReply, From: 1, To: 2, Term: 5, OK: true}},
-		Committed: []raft.Entry{{Index: 1, Term: 5, Data: store.Command{Op: store.OpPut, Key: "a"}.Encode()}},
+		AfterSave: []raft.Message{{Type: raft.VoteReply, From: 1, To: 2, Term: 5, OK: true}},
 	})
-	if err == nil {
-		t.Error("handle returned nil, but the disk is broken")
+	if len(sent.sent) > 0 {
+		t.Fatalf("sent %v before the vote was on the disk", sent.sent)
+	}
+	close(r.toDisk)
+	r.runDisk(d)
+	if err := r.finishSave(<-r.saved); err == nil {
+		t.Error("finishSave returned nil, but the disk is broken")
 	}
 	if len(sent.sent) > 0 {
-		t.Errorf("sent %v before the vote was on the disk", sent.sent)
+		t.Errorf("sent %v, but the vote is not on the disk", sent.sent)
 	}
-	if len(r.data) > 0 {
-		t.Error("changed the data before the change was on the disk")
+}
+
+// Everything that comes up while the disk is busy is saved together afterwards, in order.
+func TestWritesShareOneFlush(t *testing.T) {
+	r := &Replica{network: &recorder{}, toDisk: make(chan []raft.Ready, 1), saved: make(chan saved, 1)}
+	for i := range uint64(5) {
+		r.handle(raft.Ready{Entries: []raft.Entry{{Index: i + 1, Term: 1}}})
+	}
+	if first := <-r.toDisk; len(first) != 1 || first[0].Entries[0].Index != 1 {
+		t.Fatalf("first flush: %v; want entry 1 alone", first)
+	}
+	r.busy = false
+	r.startSave()
+	second := <-r.toDisk
+	if len(second) != 4 {
+		t.Fatalf("second flush: %d writes; want 4", len(second))
+	}
+	for i, ready := range second {
+		if ready.Entries[0].Index != uint64(i+2) {
+			t.Fatalf("second flush: %v; want entries 2 to 5 in order", second)
+		}
 	}
 }

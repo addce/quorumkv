@@ -16,6 +16,22 @@ func newNodeWithLog(id int, term uint64, entryTerms []uint64, peers ...int) *Nod
 	return n
 }
 
+// settle does what the node wants, with a disk that is done at once. It returns the last state
+// that was saved, if any, and all messages.
+func settle(n *Node) (state HardState, saved bool, messages []Message) {
+	for {
+		r := n.Ready()
+		messages = append(append(messages, r.Messages...), r.AfterSave...)
+		if !r.NeedsDisk() {
+			return state, saved, messages
+		}
+		if r.Save {
+			state, saved = r.State, true
+		}
+		n.Saved(r)
+	}
+}
+
 func logOf(terms ...uint64) []Entry {
 	var entries []Entry
 	for i, term := range terms {
@@ -52,12 +68,12 @@ func TestSilenceStartsAnElection(t *testing.T) {
 	if n.State() != Candidate || n.Term() != 5 {
 		t.Fatalf("after 10 ticks: %v in term %d; want candidate in term 5", n.State(), n.Term())
 	}
-	r := n.Ready()
-	if want := (HardState{Term: 5, VotedFor: 1}); !r.Save || r.State != want {
-		t.Fatalf("saved state %+v (save=%v); want %+v: a candidate votes for itself", r.State, r.Save, want)
+	state, saved, messages := settle(n)
+	if want := (HardState{Term: 5, VotedFor: 1}); !saved || state != want {
+		t.Fatalf("saved state %+v (save=%v); want %+v: a candidate votes for itself", state, saved, want)
 	}
-	if len(r.Messages) != 2 || r.Messages[0].Type != VoteRequest || r.Messages[0].Term != 5 {
-		t.Fatalf("messages %v; want a VoteRequest in term 5 to nodes 2 and 3", r.Messages)
+	if len(messages) != 2 || messages[0].Type != VoteRequest || messages[0].Term != 5 {
+		t.Fatalf("messages %v; want a VoteRequest in term 5 to nodes 2 and 3", messages)
 	}
 }
 
@@ -65,7 +81,8 @@ func TestOneVotePerTerm(t *testing.T) {
 	n := newNode(1, HardState{}, 2, 3)
 	ask := func(from int, term uint64) bool {
 		n.Step(Message{Type: VoteRequest, From: from, To: 1, Term: term})
-		return n.Ready().Messages[0].OK
+		_, _, messages := settle(n)
+		return messages[0].OK
 	}
 	if !ask(2, 1) {
 		t.Fatal("node 2 asked first in term 1 and should get the vote")
@@ -87,11 +104,11 @@ func TestOneVotePerTerm(t *testing.T) {
 func TestVoteSurvivesRestart(t *testing.T) {
 	n := newNode(1, HardState{}, 2, 3)
 	n.Step(Message{Type: VoteRequest, From: 2, To: 1, Term: 1})
-	saved := n.Ready().State
+	saved, _, _ := settle(n)
 
 	n = newNode(1, saved, 2, 3) // crash and restart
 	n.Step(Message{Type: VoteRequest, From: 3, To: 1, Term: 1})
-	if n.Ready().Messages[0].OK {
+	if _, _, messages := settle(n); messages[0].OK {
 		t.Fatal("after a restart the node voted a second time in term 1")
 	}
 }
@@ -173,9 +190,10 @@ func TestRandomFailures(t *testing.T) {
 		size := 3 + 2*int(seed%3) // 3, 5 or 7 nodes
 		c := newCluster(t, size, seed)
 		c.dropRate = c.random.Float64() * 0.4
+		c.slowest = c.random.IntN(20)
 		for range 40 {
 			id := 1 + c.random.IntN(size)
-			switch c.random.IntN(4) {
+			switch c.random.IntN(5) {
 			case 0:
 				c.crash(id)
 			case 1:
@@ -186,6 +204,13 @@ func TestRandomFailures(t *testing.T) {
 				c.group[id] = c.random.IntN(2)
 			case 3:
 				c.group = map[int]int{}
+			case 4: // the power fails for a moment, so only what is on the disks survives
+				for _, id := range c.ids {
+					if c.nodes[id] != nil {
+						c.crash(id)
+						c.start(id)
+					}
+				}
 			}
 			for range c.random.IntN(8) {
 				c.propose()
@@ -194,7 +219,7 @@ func TestRandomFailures(t *testing.T) {
 				c.run(1 + c.random.IntN(4))
 			}
 		}
-		c.dropRate, c.group = 0, map[int]int{}
+		c.dropRate, c.slowest, c.group = 0, 3, map[int]int{}
 		for _, id := range c.ids {
 			if c.nodes[id] == nil {
 				c.start(id)
@@ -218,8 +243,8 @@ func TestVoteNeedsAGoodLog(t *testing.T) {
 	} {
 		n := newNodeWithLog(1, 5, []uint64{1, 1, 2}, 2, 3)
 		n.Step(Message{Type: VoteRequest, From: 2, To: 1, Term: 6, LastIndex: test.lastIndex, LastTerm: test.lastTerm})
-		if got := n.Ready().Messages[0].OK; got != test.want {
-			t.Errorf("%s: vote = %v; want %v", test.name, got, test.want)
+		if _, _, messages := settle(n); messages[0].OK != test.want {
+			t.Errorf("%s: vote = %v; want %v", test.name, messages[0].OK, test.want)
 		}
 	}
 }
@@ -245,7 +270,8 @@ func TestFollowerChecksThePreviousEntry(t *testing.T) {
 			m.Entries = append(m.Entries, Entry{Index: test.prevIndex + uint64(i) + 1, Term: term})
 		}
 		n.Step(m)
-		reply := n.Ready().Messages[0]
+		_, _, messages := settle(n)
+		reply := messages[len(messages)-1] // the one after everything is on the disk
 		if reply.OK != test.ok || !slices.Equal(termsOf(n), test.want) {
 			t.Errorf("%s: ok=%v, log %v; want ok=%v, log %v", test.name, reply.OK, termsOf(n), test.ok, test.want)
 		}
@@ -264,6 +290,7 @@ func TestOldEntryIsNotCommittedByCounting(t *testing.T) {
 	for _, from := range []int{2, 3} {
 		n.Step(Message{Type: VoteReply, From: from, To: 1, Term: 4, OK: true})
 	}
+	settle(n)
 	if n.State() != Leader || !slices.Equal(termsOf(n), []uint64{1, 2, 4}) {
 		t.Fatalf("%v with log %v; want leader with an empty entry of term 4 at the end", n.State(), termsOf(n))
 	}
@@ -339,6 +366,7 @@ func TestSentEntriesNeverChange(t *testing.T) {
 	for range 10 {
 		n.Tick()
 	}
+	settle(n) // the vote for itself is on the disk
 	n.Step(Message{Type: VoteReply, From: 2, To: 1, Term: 1, OK: true})
 	n.Propose([]byte("a"))
 	n.Propose([]byte("b"))
@@ -387,5 +415,91 @@ func TestLargeEntriesTravelInSeveralMessages(t *testing.T) {
 	}
 	if entries := len(leader.Ready().Messages[0].Entries); entries != 2 {
 		t.Fatalf("%d entries of half the limit in one message; want 2", entries)
+	}
+}
+
+// A vote that is not on the disk yet must not leave the node. After a crash it would vote again.
+func TestVoteWaitsForTheDisk(t *testing.T) {
+	n := newNode(1, HardState{}, 2, 3)
+	n.Step(Message{Type: VoteRequest, From: 2, To: 1, Term: 1})
+	first := n.Ready()
+	if len(first.Messages) != 0 || len(first.AfterSave) != 1 {
+		t.Fatalf("send now: %v, after the save: %v; the vote has to wait", first.Messages, first.AfterSave)
+	}
+	n.Step(Message{Type: VoteRequest, From: 3, To: 1, Term: 1})
+	if second := n.Ready(); len(second.Messages) != 0 {
+		t.Fatalf("sent %v while term 1 is still not on the disk", second.Messages)
+	}
+	n.Saved(first)
+	n.Step(Message{Type: VoteRequest, From: 3, To: 1, Term: 1})
+	if third := n.Ready(); len(third.Messages) != 1 {
+		t.Fatalf("send now: %v; term 1 is on the disk, so nothing has to wait", third.Messages)
+	}
+}
+
+// A follower with a slow disk says at once "you are my leader", so that reads can go on. But it
+// confirms new entries only when they are on its disk.
+func TestReadsDoNotWaitForTheDisk(t *testing.T) {
+	n := newNodeWithLog(1, 3, []uint64{1, 1, 2}, 2, 3)
+	n.Step(Message{Type: Append, From: 2, To: 1, Term: 3, Round: 7, PrevIndex: 3, PrevTerm: 2, Entries: []Entry{{Index: 4, Term: 3}}})
+	r := n.Ready()
+	if len(r.Messages) != 1 || r.Messages[0].Round != 7 {
+		t.Fatalf("messages %v; want an answer to round 7 at once", r.Messages)
+	}
+	if match := r.Messages[0].Match; match != 3 {
+		t.Fatalf("match = %d; want 3, because entry 4 is not on the disk yet", match)
+	}
+	n.Saved(r)
+	if r = n.Ready(); len(r.Messages) != 1 || r.Messages[0].Match != 4 {
+		t.Fatalf("messages %v; want match 4, now that entry 4 is on the disk", r.Messages)
+	}
+}
+
+// The leader's own copy counts like any other: only when it is on the disk.
+func TestLeaderCountsItselfOnlyAfterTheSave(t *testing.T) {
+	n := newNode(1, HardState{}, 2, 3, 4, 5)
+	for range 10 {
+		n.Tick()
+	}
+	settle(n)
+	for _, from := range []int{2, 3} {
+		n.Step(Message{Type: VoteReply, From: from, To: 1, Term: 1, OK: true})
+	}
+	r := n.Ready() // the leader's first entry; its disk is slow
+	n.Step(Message{Type: AppendReply, From: 2, To: 1, Term: 1, OK: true, Match: 1})
+	n.Step(Message{Type: AppendReply, From: 3, To: 1, Term: 1, OK: true, Match: 1})
+	if n.committed != 0 {
+		t.Fatal("entry 1 is only on the disks of nodes 2 and 3, that is 2 of 5, but it is committed")
+	}
+	n.Saved(r)
+	if n.committed != 1 {
+		t.Fatal("entry 1 is on 3 of 5 disks, but it is not committed")
+	}
+}
+
+// Entry 1 changes from a to b and back to a while the disk is slow. When the first a is saved,
+// it must not count: the disk is about to replace it with b.
+func TestSaveOfAReplacedEntryDoesNotCount(t *testing.T) {
+	n := newNode(1, HardState{}, 2, 3)
+	a, b := Entry{Index: 1, Term: 1}, Entry{Index: 1, Term: 2}
+	var writes []Ready
+	for i, e := range []Entry{a, b, a} {
+		n.Step(Message{Type: Append, From: 2 + i%2, To: 1, Term: uint64(i + 1), Entries: []Entry{e}})
+		writes = append(writes, n.Ready())
+	}
+	for i, want := range []uint64{0, 0, 1} {
+		n.Saved(writes[i])
+		if n.onDisk != want {
+			t.Fatalf("after write %d of 3, entries up to %d count as saved; want %d", i+1, n.onDisk, want)
+		}
+	}
+}
+
+// The disk has 3 entries, but entry 3 is wrong, and its replacement is not on the disk yet.
+func TestReplacedEntryIsNotOnTheDisk(t *testing.T) {
+	n := newNodeWithLog(1, 3, []uint64{1, 1, 2}, 2, 3)
+	n.Step(Message{Type: Append, From: 2, To: 1, Term: 3, PrevIndex: 2, PrevTerm: 1, Entries: []Entry{{Index: 3, Term: 3}}})
+	if match := n.Ready().Messages[0].Match; match != 2 {
+		t.Fatalf("match = %d; want 2", match)
 	}
 }

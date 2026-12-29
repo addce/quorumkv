@@ -42,14 +42,16 @@ func openDisk(dir string, fsync bool) (*disk, raft.HardState, []raft.Entry, erro
 	return &disk{log}, state, entries, err
 }
 
-// save writes the state and the entries of r with one disk flush.
-func (d *disk) save(r raft.Ready) error {
+// save writes the states and the entries of all writes, in order, with one disk flush.
+func (d *disk) save(writes []raft.Ready) error {
 	var records [][]byte
-	if r.Save {
-		records = append(records, record('S', r.State.Term, uint64(r.State.VotedFor), nil))
-	}
-	for _, e := range r.Entries {
-		records = append(records, record('E', e.Index, e.Term, e.Data))
+	for _, r := range writes {
+		if r.Save {
+			records = append(records, record('S', r.State.Term, uint64(r.State.VotedFor), nil))
+		}
+		for _, e := range r.Entries {
+			records = append(records, record('E', e.Index, e.Term, e.Data))
+		}
 	}
 	if len(records) == 0 {
 		return nil

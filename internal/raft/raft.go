@@ -7,6 +7,7 @@
 //	Step     a message has arrived
 //	Propose  a client wants to change something
 //	Ready    what to save, what to send and what to apply now
+//	Saved    the disk has finished
 //
 // The caller does the real work. That keeps this code free of locks, and it lets the tests run
 // thousands of crashes and network failures in a second, and repeat any of them exactly.
@@ -60,6 +61,7 @@ type Message struct {
 	OK bool
 	// AppendReply: if OK, the follower's log is the same as the leader's up to Match.
 	// If not, the leader should try again with entries from Match+1.
+	// Match counts only entries on the follower's disk.
 	Match uint64
 
 	// Append and AppendReply: the reply repeats the number, see RequestRead.
@@ -129,14 +131,22 @@ type Node struct {
 	savedIndex uint64    // the last entry given out by Ready to be saved
 	applied    uint64    // the last entry given out by Ready to be applied
 	outbox     []Message
+
+	// The disk is slow, so the node goes on working while it writes.
+	stateOnDisk HardState // the last state that is really on the disk
+	onDisk      uint64    // the entries up to here are really on the disk
+	cuts        int       // how often a new leader replaced entries of this log
+
+	checked   uint64 // follower only: the log equals the leader's up to here
+	confirmed uint64 // follower only: the leader was told about the entries up to here
 }
 
 // New starts a node as a follower. saved and entries are what it saved before the restart.
 // They are empty for a new node.
 func New(config Config, saved HardState, entries []Entry) *Node {
-	n := &Node{config: config, term: saved.Term, votedFor: saved.VotedFor, saved: saved}
+	n := &Node{config: config, term: saved.Term, votedFor: saved.VotedFor, saved: saved, stateOnDisk: saved}
 	n.log = append([]Entry{{}}, entries...)
-	n.savedIndex = n.lastIndex()
+	n.savedIndex, n.onDisk = n.lastIndex(), n.lastIndex()
 	n.resetTimer()
 	return n
 }
@@ -151,23 +161,31 @@ func (n *Node) Committed() uint64 { return n.committed }
 // Leader returns the leader of the current term, or None if this node does not know one.
 func (n *Node) Leader() int { return n.leader }
 
-// Ready tells the caller what to do now, in this order:
+// Ready tells the caller what to do now:
 //
-//  1. If Save is true, write State to the disk.
-//  2. If there are Entries, delete all saved entries from Entries[0].Index on, and save these.
-//  3. Send Messages.
-//  4. Apply Committed to the data, in order.
-//  5. Answer the reads up to ReadRound, see RequestRead.
+//   - Send Messages.
+//   - Apply Committed to the data, in order. Then answer the reads up to ReadRound, see RequestRead.
+//   - Write to the disk: State if Save is true, then Entries. The first entry replaces a saved entry
+//     with the same index and everything after it. When all of that is on the disk, send AfterSave
+//     and call Saved.
 //
-// The order matters. A vote or an entry must be on the disk before anyone hears about it.
+// The caller does not have to wait for the disk before it calls Ready again. But the writes have to
+// happen in the order of the calls.
 type Ready struct {
-	State     HardState
-	Save      bool
-	Entries   []Entry
 	Messages  []Message
 	Committed []Entry
 	ReadRound uint64
+
+	State     HardState
+	Save      bool
+	Entries   []Entry
+	AfterSave []Message
+
+	cuts int
 }
+
+// NeedsDisk reports whether the caller has to do the last step, including the call of Saved.
+func (r Ready) NeedsDisk() bool { return r.Save || len(r.Entries) > 0 || len(r.AfterSave) > 0 }
 
 func (n *Node) Ready() Ready {
 	// Send new entries only now. If the caller calls Propose many times and then Ready once,
@@ -185,15 +203,38 @@ func (n *Node) Ready() Ready {
 		State:     state,
 		Save:      state != n.saved,
 		Entries:   n.entries(n.savedIndex+1, n.lastIndex()),
-		Messages:  n.outbox,
 		Committed: n.entries(n.applied+1, n.committed),
 		ReadRound: n.confirmedRound(),
+		cuts:      n.cuts,
+	}
+	// A message tells others about this node's term, and maybe its vote. If the node could still
+	// forget them in a crash, the message has to wait.
+	if state == n.stateOnDisk {
+		r.Messages = n.outbox
+	} else {
+		r.AfterSave = n.outbox
 	}
 	n.saved = state
 	n.savedIndex = n.lastIndex()
 	n.applied = n.committed
 	n.outbox = nil
 	return r
+}
+
+// Saved tells the node that the State and the Entries of r are on the disk.
+func (n *Node) Saved(r Ready) {
+	n.stateOnDisk = r.State
+	// If a new leader has replaced entries since this Ready, some of these entries may be gone from
+	// the log, or be on the disk now but about to be replaced there. So wait for the next write,
+	// which has the new entries.
+	if len(r.Entries) > 0 && r.cuts == n.cuts {
+		n.onDisk = r.Entries[len(r.Entries)-1].Index
+	}
+	if n.state == Leader {
+		n.checkCommit()
+	} else if n.leader != None && min(n.checked, n.onDisk) > n.confirmed {
+		n.confirm(0)
+	}
 }
 
 // Propose adds a change to the log. Only the leader can do that; on other nodes ok is false.
@@ -295,6 +336,7 @@ func (n *Node) startElection() {
 	n.term++
 	n.votedFor = n.config.ID
 	n.leader = None
+	n.checked, n.confirmed = 0, 0
 	n.votes = map[int]bool{n.config.ID: true}
 	n.resetTimer() // if nobody wins, try again later
 	for _, peer := range n.config.Peers {
@@ -355,10 +397,10 @@ func (n *Node) checkVotes() {
 	n.appendToOwnLog(nil)
 }
 
-// appendToOwnLog adds an entry to the leader's log. Ready sends it to the others.
+// appendToOwnLog adds an entry to the leader's log. Ready sends it to the others, and they can
+// save it at the same time as the leader.
 func (n *Node) appendToOwnLog(data []byte) {
 	n.log = append(n.log, Entry{Index: n.lastIndex() + 1, Term: n.term, Data: data})
-	n.checkCommit() // a cluster of one needs no replies
 }
 
 // sendAppend sends a follower the entries it does not have yet. With none, it is a heartbeat.
@@ -401,15 +443,29 @@ func (n *Node) handleAppend(m Message) {
 		if e.Index <= n.committed {
 			panic(fmt.Sprintf("raft: node %d must replace the committed entry %d", n.config.ID, e.Index))
 		}
-		// The rest of this log came from a leader that lost its place. Replace it.
-		// The third index makes append copy, because messages on their way still use the old array.
-		n.log = append(n.log[:e.Index:e.Index], m.Entries[i:]...)
-		n.savedIndex = min(n.savedIndex, e.Index-1)
+		if e.Index <= n.lastIndex() {
+			// The rest of this log came from a leader that lost its place. Cut it off. The third
+			// index makes the next append copy, because messages on their way still use this array.
+			n.log = n.log[:e.Index:e.Index]
+			n.savedIndex = min(n.savedIndex, e.Index-1)
+			n.onDisk = min(n.onDisk, e.Index-1)
+			n.cuts++
+		}
+		n.log = append(n.log, m.Entries[i:]...)
 		break
 	}
 	last := m.PrevIndex + uint64(len(m.Entries)) // after last, this log may still differ from the leader's
 	n.committed = max(n.committed, min(m.Commit, last))
-	n.send(Message{Type: AppendReply, To: m.From, OK: true, Match: last, Round: m.Round})
+	n.checked = max(n.checked, last)
+	n.confirm(m.Round)
+}
+
+// confirm tells the leader which entries it can count on. It must not count on entries that are
+// not on the disk yet, because this node would lose them in a crash. Saved confirms those later.
+// But the round is answered at once, so a read does not wait for the disk.
+func (n *Node) confirm(round uint64) {
+	n.confirmed = min(n.checked, n.onDisk)
+	n.send(Message{Type: AppendReply, To: n.leader, OK: true, Match: n.confirmed, Round: round})
 }
 
 // lastPossibleMatch is where the leader should try next after the entry at prev did not fit.
@@ -446,7 +502,10 @@ func (n *Node) handleAppendReply(m Message) {
 // checkCommit moves committed forward to the last entry that is on a majority of nodes.
 func (n *Node) checkCommit() {
 	for index := n.lastIndex(); index > n.committed; index-- {
-		copies := 1 // this node has it
+		copies := 0
+		if n.onDisk >= index {
+			copies = 1
+		}
 		for _, match := range n.match {
 			if match >= index {
 				copies++
@@ -472,6 +531,7 @@ func (n *Node) becomeFollower(term uint64) {
 	n.leader = None
 	n.votes = nil
 	n.next, n.match, n.acked = nil, nil, nil
+	n.checked, n.confirmed = 0, 0
 }
 
 // resetTimer picks a new random timeout. If all nodes waited equally long, they would all start

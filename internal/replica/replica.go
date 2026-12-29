@@ -77,15 +77,25 @@ type Replica struct {
 	failure error // why the replica stopped; set before done is closed
 	status  atomic.Pointer[Status]
 
+	toDisk chan []raft.Ready // work for the disk goroutine
+	saved  chan saved        // its answers
+
 	// Only the run goroutine uses the rest, so nothing here needs a lock.
 	node    *raft.Node
-	disk    *disk
+	unsaved []raft.Ready // what to save next
+	busy    bool         // the disk goroutine is working
 	network interface{ send(raft.Message) }
 	data    map[string]string
 	saving  map[uint64]*request // changes by their index in the log
 	reading []*request          // reads that wait for their round
 	early   []*request          // reads that came before the leader was ready for them
 	ledTerm uint64              // the term in which this node was the leader in the last loop, or 0
+}
+
+// saved says that these writes are on the disk, unless err is set.
+type saved struct {
+	writes []raft.Ready
+	err    error
 }
 
 // Open loads what the server saved before and joins the others.
@@ -117,17 +127,18 @@ func Open(options Options) (*Replica, error) {
 		reads:   make(chan *request, 1024),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
+		toDisk:  make(chan []raft.Ready, 1),
+		saved:   make(chan saved, 1),
 		node: raft.New(raft.Config{
 			ID: options.ID, Peers: peers, ElectionTicks: 10, HeartbeatTicks: 2, Rand: rand.IntN,
 		}, state, entries),
-		disk:   d,
 		data:   map[string]string{},
 		saving: map[uint64]*request{},
 	}
 	r.network = newNetwork(options.ID, options.Addrs, r.stop)
 	r.publish()
 	log.Printf("node %d: loaded term %d and %d log entries", options.ID, state.Term, len(entries))
-	go r.run()
+	go r.run(d)
 	return r, nil
 }
 
@@ -182,10 +193,19 @@ func (r *Replica) Close() error {
 	return r.failure
 }
 
-// run is the only goroutine that touches the node, the disk and the data.
-func (r *Replica) run() {
-	defer close(r.done)
-	defer r.disk.log.Close()
+// run is the only goroutine that touches the node and the data. It never waits for the disk or
+// the network, so it can always answer other servers and clients.
+func (r *Replica) run(d *disk) {
+	diskDone := make(chan struct{})
+	go func() {
+		r.runDisk(d)
+		close(diskDone)
+	}()
+	defer func() {
+		close(r.toDisk)
+		<-diskDone
+		close(r.done)
+	}()
 	ticker := time.NewTicker(r.options.Tick)
 	defer ticker.Stop()
 	for {
@@ -198,24 +218,24 @@ func (r *Replica) run() {
 			r.startChange(q)
 		case q := <-r.reads:
 			r.early = append(r.early, q)
+		case s := <-r.saved:
+			if r.failure = r.finishSave(s); r.failure != nil {
+				return // without its disk, a server must not take part any more
+			}
 		case <-r.stop:
 			return
 		}
 		r.takeWaiting()
 		r.startReads()
-		ready := r.node.Ready()
-		if err := r.handle(ready); err != nil {
-			// Without its disk, a server must not take part any more.
-			r.failure = err
+		if r.failure = r.handle(r.node.Ready()); r.failure != nil {
 			return
 		}
-		r.answerReads(ready.ReadRound)
 		r.dropRequestsOfOldTerms()
 		r.publish()
 	}
 }
 
-// takeWaiting takes everything that arrived in the meantime, so that it shares one disk flush.
+// takeWaiting takes everything that arrived in the meantime, so that it shares one message.
 func (r *Replica) takeWaiting() {
 	for range 1024 {
 		select {
@@ -231,13 +251,49 @@ func (r *Replica) takeWaiting() {
 	}
 }
 
-// handle does what Raft asks for. The order is important: see raft.Ready.
+// handle does what Raft asks for, see raft.Ready.
 func (r *Replica) handle(ready raft.Ready) error {
-	if err := r.disk.save(ready); err != nil {
+	r.sendAll(ready.Messages)
+	if err := r.applyAll(ready.Committed); err != nil {
 		return err
 	}
-	r.sendAll(ready.Messages)
-	return r.applyAll(ready.Committed)
+	r.answerReads(ready.ReadRound)
+	if ready.NeedsDisk() {
+		r.unsaved = append(r.unsaved, ready)
+	}
+	r.startSave()
+	return nil
+}
+
+// startSave gives the disk its next work, if it has nothing to do. Everything that came up while
+// it was busy goes together, with a single flush.
+func (r *Replica) startSave() {
+	if r.busy || len(r.unsaved) == 0 {
+		return
+	}
+	r.toDisk <- r.unsaved
+	r.unsaved, r.busy = nil, true
+}
+
+// finishSave does what had to wait for the disk.
+func (r *Replica) finishSave(s saved) error {
+	if s.err != nil {
+		return s.err
+	}
+	r.busy = false
+	for _, ready := range s.writes {
+		r.sendAll(ready.AfterSave)
+		r.node.Saved(ready)
+	}
+	return nil
+}
+
+// runDisk is the only goroutine that writes to the disk.
+func (r *Replica) runDisk(d *disk) {
+	defer d.log.Close()
+	for writes := range r.toDisk {
+		r.saved <- saved{writes, d.save(writes)}
+	}
 }
 
 func (r *Replica) sendAll(messages []raft.Message) {

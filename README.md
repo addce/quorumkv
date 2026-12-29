@@ -12,6 +12,7 @@ It keeps the same data on several machines with the Raft consensus algorithm, so
 - [x] Raft log replication, tested in a simulated network
 - [x] Three real servers, with reads that are never out of date
 - [x] Fault tests: kill servers and cut the network, and check every answer with Porcupine
+- [x] Reads and messages that do not wait for the disk
 - [ ] Shared rate limits and cache for [H-1B Job Copilot](https://github.com/addce/h1b-copilot)
 - [ ] Comparison with etcd
 
@@ -31,11 +32,12 @@ One of the servers is the leader. It writes a change to its log and sends it to 
 
 - **Any server can be asked.** A follower redirects the client to the leader.
 - **Reads are never out of date.** A leader that is cut off from the others may not know that there is a new one. So before it answers a read, a majority has to confirm that it still leads. Many reads share one such check.
-- **One goroutine owns everything.** The Raft state, the disk and the data belong to a single loop, so this part has no locks. Requests that arrive while it waits for the disk share the next flush.
+- **All disks work at the same time.** The leader sends a change to the others before its own disk is done. A server counts toward the majority only when the change is on its own disk, and that holds for the leader too.
+- **One loop, and it never waits.** The Raft state and the data belong to a single goroutine, so this part has no locks. A second goroutine writes to the disk. Reads go on in the meantime, and changes that arrive in the meantime share the next flush.
 
 ## How Raft is tested
 
-`internal/raft` has no clock, network or disk of its own. It only reacts to ticks and messages. So the tests can run it in a simulated network that crashes nodes, cuts connections, and loses and reorders messages. After every single step they check three rules: no term has two leaders, all nodes apply the same changes in the same order, and no read misses an earlier write. A failed run prints its seed, and the same seed repeats it exactly.
+`internal/raft` has no clock, network or disk of its own. It only reacts to ticks and messages. So the tests can run it in a simulated network that crashes nodes, cuts connections, and loses and reorders messages. The simulated disks are slow, and a crash loses what they have not finished. After every single step they check three rules: no term has two leaders, all nodes apply the same changes in the same order, and no read misses an earlier write. A failed run prints its seed, and the same seed repeats it exactly.
 
 ## How the real servers are tested
 
