@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -11,14 +12,23 @@ type cluster struct {
 	t        *testing.T
 	seed     uint64
 	random   *rand.Rand
-	nodes    map[int]*Node     // running nodes
-	disk     map[int]HardState // what each node saved; survives a crash
+	nodes    map[int]*Node // running nodes
+	disk     map[int]*disk // what each node saved; survives a crash
 	ids      []int
 	now      int
 	flying   []flight
 	dropRate float64
 	group    map[int]int    // nodes with different groups cannot talk to each other
 	leaders  map[uint64]int // term -> the leader seen in that term
+
+	committed []Entry     // committed[i] is the entry that the first node applied at index i+1
+	applied   map[int]int // how many entries each running node applied since its start
+	proposals int
+}
+
+type disk struct {
+	state   HardState
+	entries []Entry
 }
 
 type flight struct {
@@ -29,10 +39,12 @@ type flight struct {
 func newCluster(t *testing.T, size int, seed uint64) *cluster {
 	c := &cluster{
 		t: t, seed: seed, random: rand.New(rand.NewPCG(seed, 0)),
-		nodes: map[int]*Node{}, disk: map[int]HardState{}, group: map[int]int{}, leaders: map[uint64]int{},
+		nodes: map[int]*Node{}, disk: map[int]*disk{}, group: map[int]int{}, leaders: map[uint64]int{},
+		applied: map[int]int{},
 	}
 	for id := 1; id <= size; id++ {
 		c.ids = append(c.ids, id)
+		c.disk[id] = &disk{}
 	}
 	for _, id := range c.ids {
 		c.start(id)
@@ -42,7 +54,21 @@ func newCluster(t *testing.T, size int, seed uint64) *cluster {
 
 func (c *cluster) start(id int) {
 	peers := slices.DeleteFunc(slices.Clone(c.ids), func(other int) bool { return other == id })
-	c.nodes[id] = New(Config{ID: id, Peers: peers, ElectionTicks: 10, HeartbeatTicks: 2, Rand: c.random.IntN}, c.disk[id])
+	d := c.disk[id]
+	c.applied[id] = 0 // the data in memory is gone; the node applies its log again
+	c.nodes[id] = New(Config{ID: id, Peers: peers, ElectionTicks: 10, HeartbeatTicks: 2, Rand: c.random.IntN},
+		d.state, slices.Clone(d.entries))
+}
+
+// propose sends a new change to every node that thinks it is the leader.
+func (c *cluster) propose() {
+	for _, id := range c.ids {
+		if n := c.nodes[id]; n != nil && n.State() == Leader {
+			c.proposals++
+			n.Propose([]byte(fmt.Sprint("change ", c.proposals)))
+			c.handle(n)
+		}
+	}
 }
 
 func (c *cluster) crash(id int) { delete(c.nodes, id) }
@@ -76,23 +102,47 @@ func (c *cluster) run(ticks int) {
 	}
 }
 
-// handle saves and sends what the node wants, and checks the most important rule of Raft.
+// handle does what the node wants, and checks the two most important rules of Raft.
 func (c *cluster) handle(n *Node) {
 	c.t.Helper()
 	r := n.Ready()
+	d := c.disk[n.ID()]
 	if r.Save {
-		c.disk[n.ID()] = r.State
+		d.state = r.State
+	}
+	if len(r.Entries) > 0 {
+		first := int(r.Entries[0].Index)
+		if first > len(d.entries)+1 {
+			c.t.Fatalf("seed %d: node %d saves entry %d, but its disk ends at %d", c.seed, n.ID(), first, len(d.entries))
+		}
+		d.entries = append(slices.Clone(d.entries[:first-1]), r.Entries...)
 	}
 	for _, m := range r.Messages {
 		if c.random.Float64() >= c.dropRate {
 			c.flying = append(c.flying, flight{c.now + 1 + c.random.IntN(3), m})
 		}
 	}
+
+	// Rule 1: a term has at most one leader.
 	if n.State() == Leader {
 		if other, seen := c.leaders[n.Term()]; seen && other != n.ID() {
 			c.t.Fatalf("seed %d, tick %d: nodes %d and %d are both leader in term %d", c.seed, c.now, other, n.ID(), n.Term())
 		}
 		c.leaders[n.Term()] = n.ID()
+	}
+	// Rule 2: all nodes apply the same entries in the same order. This also holds after a crash.
+	for _, e := range r.Committed {
+		i := c.applied[n.ID()]
+		c.applied[n.ID()]++
+		if int(e.Index) != i+1 {
+			c.t.Fatalf("seed %d, tick %d: node %d applies entry %d after entry %d", c.seed, c.now, n.ID(), e.Index, i)
+		}
+		if i == len(c.committed) {
+			c.committed = append(c.committed, e)
+		} else if first := c.committed[i]; first.Term != e.Term || string(first.Data) != string(e.Data) {
+			c.t.Fatalf("seed %d, tick %d: at index %d node %d applies %q (term %d), but another node applied %q (term %d)",
+				c.seed, c.now, e.Index, n.ID(), e.Data, e.Term, first.Data, first.Term)
+		}
 	}
 }
 
@@ -126,4 +176,23 @@ func (c *cluster) mustElect(ticks int) *Node {
 	}
 	c.t.Fatalf("seed %d: no leader after %d ticks", c.seed, ticks)
 	return nil
+}
+
+// mustAgree checks that a new change reaches every running node.
+func (c *cluster) mustAgree(ticks int) {
+	c.t.Helper()
+	c.mustElect(ticks)
+	before := len(c.committed)
+	c.propose()
+	for range ticks {
+		c.run(1)
+		done := len(c.committed) > before
+		for id := range c.nodes {
+			done = done && c.applied[id] == len(c.committed)
+		}
+		if done {
+			return
+		}
+	}
+	c.t.Fatalf("seed %d: after %d ticks the nodes applied %v of %d entries", c.seed, ticks, c.applied, len(c.committed))
 }

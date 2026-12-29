@@ -1,11 +1,12 @@
 // Package raft is the Raft consensus algorithm (https://raft.github.io/raft.pdf).
-// So far it elects a leader. Copying the log comes next.
+// It elects a leader, and the leader copies its log to the other nodes.
 //
 // A Node has no clock, no network, no disk and no goroutines. It only reacts:
 //
-//	Tick   a little time has passed
-//	Step   a message has arrived
-//	Ready  what to save and what to send now
+//	Tick     a little time has passed
+//	Step     a message has arrived
+//	Propose  a client wants to change something
+//	Ready    what to save, what to send and what to apply now
 //
 // The caller does the real work. That keeps this code free of locks, and it lets the tests run
 // thousands of crashes and network failures in a second, and repeat any of them exactly.
@@ -31,7 +32,7 @@ type MessageType int
 const (
 	VoteRequest MessageType = iota // candidate to all: please vote for me
 	VoteReply
-	Append // leader to all: I am still here (and later: here are new log entries)
+	Append // leader to one follower: new log entries, or none just to say "I am still here"
 	AppendReply
 )
 
@@ -43,15 +44,39 @@ type Message struct {
 	Type     MessageType
 	From, To int
 	Term     uint64 // the sender's term
-	OK       bool   // in replies: the vote was given, or the append was accepted
+
+	// VoteRequest: the end of the candidate's log.
+	LastIndex, LastTerm uint64
+
+	// Append: the entry right before Entries, the new entries, and how far the leader has committed.
+	PrevIndex, PrevTerm uint64
+	Entries             []Entry
+	Commit              uint64
+
+	// VoteReply: the vote was given. AppendReply: the entries were accepted.
+	OK bool
+	// AppendReply: if OK, the follower's log is the same as the leader's up to Match.
+	// If not, the leader should try again with entries from Match+1.
+	Match uint64
 }
 
 func (m Message) String() string {
-	return fmt.Sprintf("%v %d->%d term %d ok=%v", m.Type, m.From, m.To, m.Term, m.OK)
+	return fmt.Sprintf("%v %d->%d term %d prev %d/%d entries %d commit %d ok=%v match %d",
+		m.Type, m.From, m.To, m.Term, m.PrevIndex, m.PrevTerm, len(m.Entries), m.Commit, m.OK, m.Match)
 }
 
-// HardState is what a node must remember after a crash. If it forgot its vote,
-// it could vote twice in one term, and that term could get two leaders.
+// Entry is one line of the log. Raft does not look at Data. A new leader adds an entry without Data.
+type Entry struct {
+	Index uint64 // 1, 2, 3, ...
+	Term  uint64 // the term of the leader that created it
+	Data  []byte
+}
+
+// maxEntries is the largest number of entries in one message.
+const maxEntries = 1024
+
+// HardState is what a node must remember after a crash, together with its log. If it forgot its
+// vote, it could vote twice in one term, and that term could get two leaders.
 type HardState struct {
 	Term     uint64
 	VotedFor int
@@ -79,13 +104,26 @@ type Node struct {
 	elapsed int          // ticks since the last sign of a leader; for a leader, since its last heartbeat
 	timeout int          // a follower or candidate starts an election when elapsed gets here
 
-	saved  HardState // the last state given out by Ready
-	outbox []Message
+	// log[0] is not a real entry. It stands for everything before the first entry,
+	// so that the first entry has a predecessor like all others.
+	log       []Entry
+	committed uint64 // entries up to here are on a majority of nodes and can never change
+
+	next  map[int]uint64 // leader only: the next entry to send to each follower
+	match map[int]uint64 // leader only: each follower's log equals this one up to here
+
+	saved      HardState // the last state given out by Ready
+	savedIndex uint64    // the last entry given out by Ready to be saved
+	applied    uint64    // the last entry given out by Ready to be applied
+	outbox     []Message
 }
 
-// New starts a node as a follower. saved is its state before the restart, or empty for a new node.
-func New(config Config, saved HardState) *Node {
+// New starts a node as a follower. saved and entries are what it saved before the restart.
+// They are empty for a new node.
+func New(config Config, saved HardState, entries []Entry) *Node {
 	n := &Node{config: config, term: saved.Term, votedFor: saved.VotedFor, saved: saved}
+	n.log = append([]Entry{{}}, entries...)
+	n.savedIndex = n.lastIndex()
 	n.resetTimer()
 	return n
 }
@@ -97,20 +135,56 @@ func (n *Node) State() State { return n.state }
 // Leader returns the leader of the current term, or None if this node does not know one.
 func (n *Node) Leader() int { return n.leader }
 
-// Ready tells the caller what to do now, in this order: if Save is true, write State to the disk.
-// Then send the messages. The order matters: a vote must be on the disk before anyone hears of it.
+// Ready tells the caller what to do now, in this order:
+//
+//  1. If Save is true, write State to the disk.
+//  2. If there are Entries, delete all saved entries from Entries[0].Index on, and save these.
+//  3. Send Messages.
+//  4. Apply Committed to the data, in order.
+//
+// The order matters. A vote or an entry must be on the disk before anyone hears about it.
 type Ready struct {
-	State    HardState
-	Save     bool
-	Messages []Message
+	State     HardState
+	Save      bool
+	Entries   []Entry
+	Messages  []Message
+	Committed []Entry
 }
 
 func (n *Node) Ready() Ready {
+	// Send new entries only now. If the caller calls Propose many times and then Ready once,
+	// they all travel in one message.
+	if n.state == Leader {
+		for _, peer := range n.config.Peers {
+			if n.next[peer] <= n.lastIndex() {
+				n.sendAppend(peer)
+			}
+		}
+	}
 	state := HardState{Term: n.term, VotedFor: n.votedFor}
-	r := Ready{State: state, Save: state != n.saved, Messages: n.outbox}
+	r := Ready{
+		State:     state,
+		Save:      state != n.saved,
+		Entries:   n.entries(n.savedIndex+1, n.lastIndex()),
+		Messages:  n.outbox,
+		Committed: n.entries(n.applied+1, n.committed),
+	}
 	n.saved = state
+	n.savedIndex = n.lastIndex()
+	n.applied = n.committed
 	n.outbox = nil
 	return r
+}
+
+// Propose adds a change to the log. Only the leader can do that; on other nodes ok is false.
+// The change is safe when an entry with this index and this term comes out of Ready as Committed.
+// If another entry comes out at this index, the change is lost and the client must try again.
+func (n *Node) Propose(data []byte) (index, term uint64, ok bool) {
+	if n.state != Leader {
+		return 0, 0, false
+	}
+	n.appendToOwnLog(data)
+	return n.lastIndex(), n.term, true
 }
 
 // Tick must be called at a steady pace, for example every 10 ms.
@@ -119,7 +193,9 @@ func (n *Node) Tick() {
 	if n.state == Leader {
 		if n.elapsed >= n.config.HeartbeatTicks {
 			n.elapsed = 0
-			n.sendToAll(Message{Type: Append})
+			for _, peer := range n.config.Peers {
+				n.sendAppend(peer)
+			}
 		}
 	} else if n.elapsed >= n.timeout {
 		n.startElection()
@@ -150,6 +226,8 @@ func (n *Node) Step(m Message) {
 		n.handleVoteReply(m)
 	case Append:
 		n.handleAppend(m)
+	case AppendReply:
+		n.handleAppendReply(m)
 	}
 }
 
@@ -158,7 +236,6 @@ func (n *Node) Step(m Message) {
 // This is why a term cannot have two leaders.
 func (n *Node) majority() int {
 	nodes := len(n.config.Peers) + 1 // the others and this node
-	// TODO 1: return the number of votes that is more than half of nodes.
 	return nodes/2 + 1
 }
 
@@ -170,14 +247,15 @@ func (n *Node) startElection() {
 	n.leader = None
 	n.votes = map[int]bool{n.config.ID: true}
 	n.resetTimer() // if nobody wins, try again later
-	n.sendToAll(Message{Type: VoteRequest})
+	for _, peer := range n.config.Peers {
+		n.send(Message{Type: VoteRequest, To: peer, LastIndex: n.lastIndex(), LastTerm: n.termAt(n.lastIndex())})
+	}
 	n.checkVotes() // a cluster of one has already won
 }
 
 // handleVoteRequest answers a candidate of the current term.
 func (n *Node) handleVoteRequest(m Message) {
-	// TODO 3: may this node vote for m.From?
-	canVote := n.votedFor == None || n.votedFor == m.From
+	canVote := (n.votedFor == None || n.votedFor == m.From) && n.isUpToDate(m.LastIndex, m.LastTerm)
 	if canVote {
 		n.votedFor = m.From
 		n.resetTimer() // give the candidate time to win
@@ -193,14 +271,57 @@ func (n *Node) handleVoteReply(m Message) {
 	n.checkVotes()
 }
 
-func (n *Node) checkVotes() {
-	if len(n.votes) >= n.majority() {
-		n.state = Leader
-		n.leader = n.config.ID
-		n.votes = nil
-		n.elapsed = 0
-		n.sendToAll(Message{Type: Append}) // tell everyone at once, before they start elections too
+// isUpToDate reports whether a candidate's log is at least as good as this node's log.
+// The log with the later last term is better. If the last terms are equal, the longer log is.
+//
+// Every committed entry is on a majority of nodes, and a winner needs votes from a majority. So at
+// least one voter has the entry, and refuses candidates without it. A leader never misses one.
+func (n *Node) isUpToDate(lastIndex, lastTerm uint64) bool {
+	myIndex := n.lastIndex()
+	myTerm := n.termAt(myIndex)
+	if lastTerm != myTerm {
+		return lastTerm > myTerm
 	}
+	return lastIndex >= myIndex
+}
+
+func (n *Node) checkVotes() {
+	if len(n.votes) < n.majority() {
+		return
+	}
+	n.state = Leader
+	n.leader = n.config.ID
+	n.votes = nil
+	n.elapsed = 0
+	n.next = map[int]uint64{}
+	n.match = map[int]uint64{}
+	for _, peer := range n.config.Peers {
+		n.next[peer] = n.lastIndex() + 1 // a guess; a follower that misses entries will say so
+	}
+	// A leader may only commit entries of its own term (see checkCommit). This empty one lets it
+	// commit everything before it right away, instead of waiting for the next client.
+	n.appendToOwnLog(nil)
+}
+
+// appendToOwnLog adds an entry to the leader's log. Ready sends it to the others.
+func (n *Node) appendToOwnLog(data []byte) {
+	n.log = append(n.log, Entry{Index: n.lastIndex() + 1, Term: n.term, Data: data})
+	n.checkCommit() // a cluster of one needs no replies
+}
+
+// sendAppend sends a follower the entries it does not have yet. With none, it is a heartbeat.
+func (n *Node) sendAppend(peer int) {
+	prev := n.next[peer] - 1
+	last := min(n.lastIndex(), prev+maxEntries)
+	n.send(Message{
+		Type: Append, To: peer,
+		PrevIndex: prev, PrevTerm: n.termAt(prev),
+		Entries: n.entries(prev+1, last),
+		Commit:  n.committed,
+	})
+	// Expect that they arrive, so that the next message does not repeat them. If this message is
+	// lost, the follower refuses the next one, and handleAppendReply goes back.
+	n.next[peer] = last + 1
 }
 
 // handleAppend hears from the leader of the current term.
@@ -209,7 +330,83 @@ func (n *Node) handleAppend(m Message) {
 	n.leader = m.From
 	n.votes = nil
 	n.resetTimer()
-	n.send(Message{Type: AppendReply, To: m.From, OK: true})
+
+	// Accept the entries only if the entry before them is the same as the leader's. That entry was
+	// accepted by the same rule, and so on back to the start. So the whole log is the same.
+	// TODO 2: refuse if the entry m.PrevIndex is missing here, or if it has another term than m.PrevTerm.
+		refuse := m.PrevIndex > n.lastIndex() || n.termAt(m.PrevIndex) != m.PrevTerm
+	if refuse {
+		n.send(Message{Type: AppendReply, To: m.From, Match: n.lastPossibleMatch(m.PrevIndex)})
+		return
+	}
+	for i, e := range m.Entries {
+		if e.Index <= n.lastIndex() && n.termAt(e.Index) == e.Term {
+			continue // already here; do not cut the log, this can be an old message
+		}
+		if e.Index <= n.committed {
+			panic(fmt.Sprintf("raft: node %d must replace the committed entry %d", n.config.ID, e.Index))
+		}
+		// The rest of this log came from a leader that lost its place. Replace it.
+		// The third index makes append copy, because messages on their way still use the old array.
+		n.log = append(n.log[:e.Index:e.Index], m.Entries[i:]...)
+		n.savedIndex = min(n.savedIndex, e.Index-1)
+		break
+	}
+	last := m.PrevIndex + uint64(len(m.Entries)) // after last, this log may still differ from the leader's
+	n.committed = max(n.committed, min(m.Commit, last))
+	n.send(Message{Type: AppendReply, To: m.From, OK: true, Match: last})
+}
+
+// lastPossibleMatch is where the leader should try next after the entry at prev did not fit.
+// It skips a whole term at once, because going back one entry per message can take very long.
+func (n *Node) lastPossibleMatch(prev uint64) uint64 {
+	if prev > n.lastIndex() {
+		return n.lastIndex()
+	}
+	wrong := n.termAt(prev)
+	for prev > n.committed && n.termAt(prev) == wrong {
+		prev--
+	}
+	return prev
+}
+
+func (n *Node) handleAppendReply(m Message) {
+	if n.state != Leader {
+		return
+	}
+	if !m.OK {
+		// Go back, but never behind what the follower confirmed: replies can arrive late.
+		// Ready sends the entries again.
+		n.next[m.From] = max(m.Match, n.match[m.From]) + 1
+		return
+	}
+	if m.Match > n.match[m.From] {
+		n.match[m.From] = m.Match
+		n.next[m.From] = max(n.next[m.From], m.Match+1)
+		n.checkCommit()
+	}
+}
+
+// checkCommit moves committed forward to the last entry that is on a majority of nodes.
+func (n *Node) checkCommit() {
+	for index := n.lastIndex(); index > n.committed; index-- {
+		copies := 1 // this node has it
+		for _, match := range n.match {
+			if match >= index {
+				copies++
+			}
+		}
+		// The entry must also be from this term. An older entry can be on a majority and still be
+		// replaced by a later leader (figure 8 in the paper). Once an entry of this term is
+		// committed, everything before it is safe too.
+		//
+		// TODO 3: is this entry committed?
+		isCommitted := copies >= n.majority() && n.termAt(index) == n.term
+		if isCommitted {
+			n.committed = index
+			return
+		}
+	}
 }
 
 func (n *Node) becomeFollower(term uint64) {
@@ -221,6 +418,7 @@ func (n *Node) becomeFollower(term uint64) {
 	n.votedFor = None // a new term, a new vote
 	n.leader = None
 	n.votes = nil
+	n.next, n.match = nil, nil
 }
 
 // resetTimer picks a new random timeout. If all nodes waited equally long, they would all start
@@ -236,9 +434,14 @@ func (n *Node) send(m Message) {
 	n.outbox = append(n.outbox, m)
 }
 
-func (n *Node) sendToAll(m Message) {
-	for _, peer := range n.config.Peers {
-		m.To = peer
-		n.send(m)
+func (n *Node) lastIndex() uint64 { return n.log[len(n.log)-1].Index }
+
+func (n *Node) termAt(index uint64) uint64 { return n.log[index].Term }
+
+// entries returns the entries from first to last, both included.
+func (n *Node) entries(first, last uint64) []Entry {
+	if first > last {
+		return nil
 	}
+	return n.log[first : last+1 : last+1]
 }

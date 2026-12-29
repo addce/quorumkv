@@ -1,9 +1,35 @@
 package raft
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func newNode(id int, saved HardState, peers ...int) *Node {
-	return New(Config{ID: id, Peers: peers, ElectionTicks: 10, HeartbeatTicks: 2, Rand: func(int) int { return 0 }}, saved)
+	return New(Config{ID: id, Peers: peers, ElectionTicks: 10, HeartbeatTicks: 2, Rand: func(int) int { return 0 }}, saved, nil)
+}
+
+// newNodeWithLog starts a node whose log has one entry for each of the given terms.
+func newNodeWithLog(id int, term uint64, entryTerms []uint64, peers ...int) *Node {
+	n := New(Config{ID: id, Peers: peers, ElectionTicks: 10, HeartbeatTicks: 2, Rand: func(int) int { return 0 }},
+		HardState{Term: term}, logOf(entryTerms...))
+	return n
+}
+
+func logOf(terms ...uint64) []Entry {
+	var entries []Entry
+	for i, term := range terms {
+		entries = append(entries, Entry{Index: uint64(i + 1), Term: term, Data: []byte{byte(term)}})
+	}
+	return entries
+}
+
+func termsOf(n *Node) []uint64 {
+	var terms []uint64
+	for _, e := range n.entries(1, n.lastIndex()) {
+		terms = append(terms, e.Term)
+	}
+	return terms
 }
 
 func TestMajority(t *testing.T) {
@@ -135,7 +161,8 @@ func TestMinorityCannotElect(t *testing.T) {
 }
 
 // Random crashes, restarts, network cuts and lost messages. handle checks after every single
-// step that no term has two leaders. In the end everything works again, and a leader must appear.
+// step that no term has two leaders, and that all nodes apply the same changes in the same order.
+// In the end everything works again, and a new change must reach every node.
 func TestRandomFailures(t *testing.T) {
 	runs := 1000
 	if testing.Short() {
@@ -159,7 +186,10 @@ func TestRandomFailures(t *testing.T) {
 			case 3:
 				c.group = map[int]int{}
 			}
-			c.run(1 + c.random.IntN(40))
+			for range c.random.IntN(8) {
+				c.propose()
+				c.run(1 + c.random.IntN(8))
+			}
 		}
 		c.dropRate, c.group = 0, map[int]int{}
 		for _, id := range c.ids {
@@ -167,6 +197,162 @@ func TestRandomFailures(t *testing.T) {
 				c.start(id)
 			}
 		}
-		c.mustElect(1000)
+		c.mustAgree(1000)
+	}
+}
+
+func TestVoteNeedsAGoodLog(t *testing.T) {
+	for _, test := range []struct {
+		name                string
+		lastIndex, lastTerm uint64
+		want                bool
+	}{
+		{"same log", 3, 2, true},
+		{"longer log, same last term", 4, 2, true},
+		{"shorter log, same last term", 2, 2, false},
+		{"shorter log, but a later last term", 1, 3, true},
+		{"longer log, but an earlier last term", 9, 1, false},
+	} {
+		n := newNodeWithLog(1, 5, []uint64{1, 1, 2}, 2, 3)
+		n.Step(Message{Type: VoteRequest, From: 2, To: 1, Term: 6, LastIndex: test.lastIndex, LastTerm: test.lastTerm})
+		if got := n.Ready().Messages[0].OK; got != test.want {
+			t.Errorf("%s: vote = %v; want %v", test.name, got, test.want)
+		}
+	}
+}
+
+func TestFollowerChecksThePreviousEntry(t *testing.T) {
+	for _, test := range []struct {
+		name                string
+		prevIndex, prevTerm uint64
+		entries             []uint64 // terms
+		ok                  bool
+		want                []uint64 // terms in the log afterwards
+	}{
+		{"next entry", 3, 2, []uint64{3}, true, []uint64{1, 1, 2, 3}},
+		{"heartbeat", 3, 2, nil, true, []uint64{1, 1, 2}},
+		{"entry is missing", 4, 2, []uint64{3}, false, []uint64{1, 1, 2}},
+		{"entry has another term", 3, 3, []uint64{3}, false, []uint64{1, 1, 2}},
+		{"wrong end is replaced", 2, 1, []uint64{3, 3}, true, []uint64{1, 1, 3, 3}},
+		{"old message does not cut the log", 0, 0, []uint64{1}, true, []uint64{1, 1, 2}},
+	} {
+		n := newNodeWithLog(1, 3, []uint64{1, 1, 2}, 2, 3)
+		m := Message{Type: Append, From: 2, To: 1, Term: 3, PrevIndex: test.prevIndex, PrevTerm: test.prevTerm}
+		for i, term := range test.entries {
+			m.Entries = append(m.Entries, Entry{Index: test.prevIndex + uint64(i) + 1, Term: term})
+		}
+		n.Step(m)
+		reply := n.Ready().Messages[0]
+		if reply.OK != test.ok || !slices.Equal(termsOf(n), test.want) {
+			t.Errorf("%s: ok=%v, log %v; want ok=%v, log %v", test.name, reply.OK, termsOf(n), test.ok, test.want)
+		}
+		if last := test.prevIndex + uint64(len(test.entries)); reply.OK && reply.Match != last {
+			t.Errorf("%s: match %d; want %d", test.name, reply.Match, last)
+		}
+	}
+}
+
+// Figure 8 of the paper: an entry of an older term is on a majority, but it is not safe yet.
+func TestOldEntryIsNotCommittedByCounting(t *testing.T) {
+	n := newNodeWithLog(1, 3, []uint64{1, 2}, 2, 3, 4, 5)
+	for range 10 {
+		n.Tick()
+	}
+	for _, from := range []int{2, 3} {
+		n.Step(Message{Type: VoteReply, From: from, To: 1, Term: 4, OK: true})
+	}
+	if n.State() != Leader || !slices.Equal(termsOf(n), []uint64{1, 2, 4}) {
+		t.Fatalf("%v with log %v; want leader with an empty entry of term 4 at the end", n.State(), termsOf(n))
+	}
+	for _, from := range []int{2, 3} {
+		n.Step(Message{Type: AppendReply, From: from, To: 1, Term: 4, OK: true, Match: 2})
+	}
+	if n.committed != 0 {
+		t.Fatalf("committed = %d; entry 2 is on 3 of 5 nodes, but it is from term 2 and this is term 4", n.committed)
+	}
+	n.Step(Message{Type: AppendReply, From: 2, To: 1, Term: 4, OK: true, Match: 3})
+	if n.committed != 0 {
+		t.Fatalf("committed = %d; entry 3 is only on 2 of 5 nodes", n.committed)
+	}
+	n.Step(Message{Type: AppendReply, From: 3, To: 1, Term: 4, OK: true, Match: 3})
+	if n.committed != 3 {
+		t.Fatalf("committed = %d; entry 3 is from this term and on 3 of 5 nodes; want 3", n.committed)
+	}
+}
+
+func TestOnlyTheLeaderAcceptsChanges(t *testing.T) {
+	c := newCluster(t, 3, 1)
+	leader := c.mustElect(200)
+	for _, id := range c.ids {
+		if _, _, ok := c.nodes[id].Propose([]byte("x")); ok != (id == leader.ID()) {
+			t.Errorf("node %d (%v): Propose ok=%v", id, c.nodes[id].State(), ok)
+		}
+	}
+}
+
+func TestManyProposalsTravelTogether(t *testing.T) {
+	c := newCluster(t, 3, 1)
+	leader := c.mustElect(200)
+	for range 100 {
+		leader.Propose([]byte("x"))
+	}
+	r := leader.Ready()
+	if len(r.Messages) != 2 || len(r.Messages[0].Entries) != 100 {
+		t.Fatalf("%d messages; want one with 100 entries for each follower", len(r.Messages))
+	}
+}
+
+func TestFollowerCatchesUpAfterALongTime(t *testing.T) {
+	runs := 20
+	if testing.Short() {
+		runs = 2
+	}
+	for seed := range uint64(runs) {
+		c := newCluster(t, 3, seed)
+		c.mustAgree(200) // stop here if copying does not work at all
+		late := c.mustElect(200).ID()%3 + 1
+		c.crash(late)
+		for range 1500 { // more than fits in one message
+			c.propose()
+		}
+		c.run(100)
+		c.start(late)
+		c.mustAgree(200)
+	}
+}
+
+// The leader has committed 3 entries, but it only checked that entries 1 and 2 are the same here.
+func TestCommitStopsAtTheCheckedPart(t *testing.T) {
+	n := newNodeWithLog(1, 3, []uint64{1, 1, 2}, 2, 3)
+	n.Step(Message{Type: Append, From: 2, To: 1, Term: 3, PrevIndex: 2, PrevTerm: 1, Commit: 3})
+	if n.committed != 2 {
+		t.Fatalf("committed = %d; want 2, because entry 3 may still be wrong", n.committed)
+	}
+}
+
+// Messages share memory with the log. Replacing log entries must not change a message on its way.
+func TestSentEntriesNeverChange(t *testing.T) {
+	n := newNodeWithLog(1, 0, nil, 2, 3)
+	for range 10 {
+		n.Tick()
+	}
+	n.Step(Message{Type: VoteReply, From: 2, To: 1, Term: 1, OK: true})
+	n.Propose([]byte("a"))
+	n.Propose([]byte("b"))
+	var sent Message
+	for _, m := range n.Ready().Messages {
+		if len(m.Entries) > 0 {
+			sent = m
+		}
+	}
+	before := slices.Clone(sent.Entries)
+	n.Step(Message{Type: Append, From: 3, To: 1, Term: 2, Entries: logOf(2, 2, 2)})
+	if len(before) != 3 || !slices.Equal(termsOf(n), []uint64{2, 2, 2}) {
+		t.Fatalf("sent %v, log %v", before, termsOf(n))
+	}
+	for i, e := range sent.Entries {
+		if e.Term != before[i].Term || string(e.Data) != string(before[i].Data) {
+			t.Fatalf("a message that was already sent changed from %v to %v", before, sent.Entries)
+		}
 	}
 }

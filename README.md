@@ -9,7 +9,7 @@ It keeps the same data on several machines with the Raft consensus algorithm, so
 - [x] One node in memory, HTTP API, load generator
 - [x] Write-ahead log and snapshots: survive a crash
 - [x] Raft leader election, tested in a simulated network
-- [ ] Raft log replication
+- [x] Raft log replication, tested in a simulated network
 - [ ] Three real servers
 - [ ] Fault tests: kill nodes and cut the network, then check every read and write with Porcupine
 - [ ] Shared rate limits and cache for [H-1B Job Copilot](https://github.com/addce/h1b-copilot)
@@ -25,9 +25,9 @@ Waiting for the disk is slow, so all clients that wait at the same moment share 
 
 `make crash` kills the server again and again while 20 clients write to it, and checks that no confirmed write is lost.
 
-## How a leader is elected
+## How Raft is tested
 
-`internal/raft` has no clock, network or disk of its own. It only reacts to ticks and messages. So the tests can run it in a simulated network that crashes nodes, cuts connections, and loses and reorders messages. After every single step they check that no term has two leaders. A failed run prints its seed, and the same seed repeats it exactly.
+`internal/raft` has no clock, network or disk of its own. It only reacts to ticks and messages. So the tests can run it in a simulated network that crashes nodes, cuts connections, and loses and reorders messages. After every single step they check two rules: no term has two leaders, and all nodes apply the same changes in the same order. A failed run prints its seed, and the same seed repeats it exactly.
 
 ## Performance
 

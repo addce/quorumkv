@@ -1,9 +1,11 @@
 .PHONY: test run bench crash
 
-# -race makes Go report two goroutines touching the same data without a lock.
+# -race makes Go report two goroutines touching the same data without a lock. It is slow, so the
+# 1000 random runs of internal/raft, which has no goroutines, follow without it.
 test:
 	go vet ./...
-	go test -race ./...
+	go test -race -short ./...
+	go test ./internal/raft
 
 run:
 	go run ./cmd/server $(ARGS)
