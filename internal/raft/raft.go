@@ -8,6 +8,7 @@
 //	Propose  a client wants to change something
 //	Ready    what to save, what to send and what to apply now
 //	Saved    the disk has finished
+//	Compact  a snapshot is on the disk, so the start of the log can go
 //
 // The caller does the real work. That keeps this code free of locks, and it lets the tests run
 // thousands of crashes and network failures in a second, and repeat any of them exactly.
@@ -38,10 +39,11 @@ const (
 	VoteReply
 	Append // leader to one follower: new log entries, or none just to say "I am still here"
 	AppendReply
+	InstallSnapshot // leader to a follower that needs entries the leader has dropped; also answered by AppendReply
 )
 
 func (t MessageType) String() string {
-	return [...]string{"VoteRequest", "VoteReply", "Append", "AppendReply"}[t]
+	return [...]string{"VoteRequest", "VoteReply", "Append", "AppendReply", "InstallSnapshot"}[t]
 }
 
 type Message struct {
@@ -56,6 +58,9 @@ type Message struct {
 	PrevIndex, PrevTerm uint64
 	Entries             []Entry
 	Commit              uint64
+
+	// InstallSnapshot: the data after all entries up to PrevIndex.
+	Data []byte
 
 	// VoteReply: the vote was given. AppendReply: the entries were accepted.
 	OK bool
@@ -80,6 +85,13 @@ type Entry struct {
 	Data  []byte
 }
 
+// Snapshot is the data after all entries up to Index. With it, nobody needs those entries any more.
+// Raft does not look at Data.
+type Snapshot struct {
+	Index, Term uint64 // of the last entry
+	Data        []byte
+}
+
 // One message has at most maxEntries entries, and stops after maxBytes of data.
 const (
 	maxEntries = 1024
@@ -91,6 +103,14 @@ const (
 type HardState struct {
 	Term     uint64
 	VotedFor int
+}
+
+// Disk is everything a node finds on its disk when it starts. It is empty for a new node.
+type Disk struct {
+	State    HardState
+	Snapshot Snapshot
+	Start    Entry // the last entry before the log; it has no Data
+	Entries  []Entry
 }
 
 type Config struct {
@@ -115,13 +135,15 @@ type Node struct {
 	elapsed int          // ticks since the last sign of a leader; for a leader, since its last heartbeat
 	timeout int          // a follower or candidate starts an election when elapsed gets here
 
-	// log[0] is not a real entry. It stands for everything before the first entry,
-	// so that the first entry has a predecessor like all others.
+	// log[0] is not a real entry. It stands for everything before the first entry, which is in the
+	// snapshot. So the first entry has a predecessor like all others.
 	log       []Entry
+	snapshot  Snapshot
 	committed uint64 // entries up to here are on a majority of nodes and can never change
 
 	next  map[int]uint64 // leader only: the next entry to send to each follower
 	match map[int]uint64 // leader only: each follower's log equals this one up to here
+	wait  map[int]int    // leader only: ticks to wait for a follower that was sent a snapshot
 
 	round     uint64         // leader only: counts the calls of RequestRead
 	roundSent uint64         // the last round that was sent to everyone
@@ -131,22 +153,29 @@ type Node struct {
 	savedIndex uint64    // the last entry given out by Ready to be saved
 	applied    uint64    // the last entry given out by Ready to be applied
 	outbox     []Message
+	installed  bool // the snapshot came from the leader, and Ready has to give it out
+	rewrite    bool // the log has a new start, and Ready has to give out all of it
 
 	// The disk is slow, so the node goes on working while it writes.
 	stateOnDisk HardState // the last state that is really on the disk
 	onDisk      uint64    // the entries up to here are really on the disk
-	cuts        int       // how often a new leader replaced entries of this log
+	cuts        int       // how often a leader replaced entries of this log
 
 	checked   uint64 // follower only: the log equals the leader's up to here
 	confirmed uint64 // follower only: the leader was told about the entries up to here
 }
 
-// New starts a node as a follower. saved and entries are what it saved before the restart.
-// They are empty for a new node.
-func New(config Config, saved HardState, entries []Entry) *Node {
-	n := &Node{config: config, term: saved.Term, votedFor: saved.VotedFor, saved: saved, stateOnDisk: saved}
-	n.log = append([]Entry{{}}, entries...)
-	n.savedIndex, n.onDisk = n.lastIndex(), n.lastIndex()
+// New starts a node as a follower, with what it saved before the restart.
+func New(config Config, disk Disk) *Node {
+	n := &Node{config: config, term: disk.State.Term, votedFor: disk.State.VotedFor, saved: disk.State, stateOnDisk: disk.State}
+	n.log = append([]Entry{disk.Start}, disk.Entries...)
+	n.savedIndex = n.lastIndex()
+	if disk.Snapshot.Index > disk.Start.Index {
+		n.startAfter(disk.Snapshot) // it crashed between saving the snapshot and shortening the log
+	}
+	n.snapshot = disk.Snapshot
+	n.committed, n.applied = n.snapshot.Index, n.snapshot.Index
+	n.onDisk = n.lastIndex()
 	n.resetTimer()
 	return n
 }
@@ -164,20 +193,25 @@ func (n *Node) Leader() int { return n.leader }
 // Ready tells the caller what to do now:
 //
 //   - Send Messages.
-//   - Apply Committed to the data, in order. Then answer the reads up to ReadRound, see RequestRead.
-//   - Write to the disk: State if Save is true, then Entries. The first entry replaces a saved entry
-//     with the same index and everything after it. When all of that is on the disk, send AfterSave
-//     and call Saved.
+//   - If there is a Snapshot, replace all data with it. Then apply Committed, in order. Then answer
+//     the reads up to ReadRound, see RequestRead.
+//   - Write to the disk, in this order: Snapshot; State if Save is true; Entries. The first entry
+//     replaces a saved entry with the same index and everything after it. If Rewrite is true, start a
+//     new log file with Start, State and Entries instead, and drop the old one. When all of that is
+//     on the disk, send AfterSave and call Saved.
 //
 // The caller does not have to wait for the disk before it calls Ready again. But the writes have to
 // happen in the order of the calls.
 type Ready struct {
 	Messages  []Message
+	Snapshot  *Snapshot
 	Committed []Entry
 	ReadRound uint64
 
 	State     HardState
 	Save      bool
+	Rewrite   bool
+	Start     Entry
 	Entries   []Entry
 	AfterSave []Message
 
@@ -185,14 +219,16 @@ type Ready struct {
 }
 
 // NeedsDisk reports whether the caller has to do the last step, including the call of Saved.
-func (r Ready) NeedsDisk() bool { return r.Save || len(r.Entries) > 0 || len(r.AfterSave) > 0 }
+func (r Ready) NeedsDisk() bool {
+	return r.Save || r.Rewrite || len(r.Entries) > 0 || len(r.AfterSave) > 0
+}
 
 func (n *Node) Ready() Ready {
 	// Send new entries only now. If the caller calls Propose many times and then Ready once,
 	// they all travel in one message.
 	if n.state == Leader {
 		for _, peer := range n.config.Peers {
-			if n.next[peer] <= n.lastIndex() || n.roundSent < n.round {
+			if n.wait[peer] == 0 && n.next[peer] <= n.lastIndex() || n.roundSent < n.round {
 				n.sendAppend(peer)
 			}
 		}
@@ -202,10 +238,16 @@ func (n *Node) Ready() Ready {
 	r := Ready{
 		State:     state,
 		Save:      state != n.saved,
+		Rewrite:   n.rewrite,
+		Start:     n.log[0],
 		Entries:   n.entries(n.savedIndex+1, n.lastIndex()),
 		Committed: n.entries(n.applied+1, n.committed),
 		ReadRound: n.confirmedRound(),
 		cuts:      n.cuts,
+	}
+	if n.installed {
+		snapshot := n.snapshot
+		r.Snapshot = &snapshot
 	}
 	// A message tells others about this node's term, and maybe its vote. If the node could still
 	// forget them in a crash, the message has to wait.
@@ -217,24 +259,50 @@ func (n *Node) Ready() Ready {
 	n.saved = state
 	n.savedIndex = n.lastIndex()
 	n.applied = n.committed
-	n.outbox = nil
+	n.outbox, n.installed, n.rewrite = nil, false, false
 	return r
 }
 
-// Saved tells the node that the State and the Entries of r are on the disk.
+// Saved tells the node that everything r wanted on the disk is there.
 func (n *Node) Saved(r Ready) {
 	n.stateOnDisk = r.State
-	// If a new leader has replaced entries since this Ready, some of these entries may be gone from
-	// the log, or be on the disk now but about to be replaced there. So wait for the next write,
-	// which has the new entries.
-	if len(r.Entries) > 0 && r.cuts == n.cuts {
-		n.onDisk = r.Entries[len(r.Entries)-1].Index
+	// If a leader has replaced entries since this Ready, some of these entries may be gone from the
+	// log, or be on the disk now but about to be replaced there. So wait for the next write, which
+	// has the new entries.
+	if r.cuts == n.cuts {
+		if r.Rewrite {
+			n.onDisk = max(n.onDisk, r.Start.Index) // they are in the snapshot
+		}
+		if len(r.Entries) > 0 {
+			n.onDisk = r.Entries[len(r.Entries)-1].Index
+		}
 	}
 	if n.state == Leader {
 		n.checkCommit()
 	} else if n.leader != None && min(n.checked, n.onDisk) > n.confirmed {
 		n.confirm(0)
 	}
+}
+
+// Compact tells the node that a snapshot is on the disk, so that it can drop the start of its log.
+// The snapshot must have exactly the entries up to its Index applied, all of them given out by Ready.
+func (n *Node) Compact(s Snapshot) {
+	if s.Index > n.log[0].Index { // otherwise, a newer one came from the leader in the meantime
+		n.startAfter(s)
+	}
+}
+
+// startAfter makes the log start after the last entry of the snapshot. If the log has that entry,
+// what follows it stays. If not, the log ends earlier or comes from an old leader, and all of it goes.
+func (n *Node) startAfter(s Snapshot) {
+	var rest []Entry
+	if n.has(s.Index, s.Term) {
+		rest = n.entries(s.Index+1, n.lastIndex())
+	}
+	n.log = append([]Entry{{Index: s.Index, Term: s.Term}}, rest...) // a copy, so the old memory is free
+	n.snapshot = s
+	n.savedIndex = s.Index // the new log file needs all that follows
+	n.rewrite = true
 }
 
 // Propose adds a change to the log. Only the leader can do that; on other nodes ok is false.
@@ -288,6 +356,9 @@ func (n *Node) Tick() {
 				n.sendAppend(peer)
 			}
 		}
+		for peer, ticks := range n.wait {
+			n.wait[peer] = max(0, ticks-1)
+		}
 	} else if n.elapsed >= n.timeout {
 		n.startElection()
 	}
@@ -304,7 +375,7 @@ func (n *Node) Step(m Message) {
 		switch m.Type {
 		case VoteRequest:
 			n.send(Message{Type: VoteReply, To: m.From})
-		case Append:
+		case Append, InstallSnapshot:
 			n.send(Message{Type: AppendReply, To: m.From})
 		}
 		return
@@ -319,6 +390,8 @@ func (n *Node) Step(m Message) {
 		n.handleAppend(m)
 	case AppendReply:
 		n.handleAppendReply(m)
+	case InstallSnapshot:
+		n.handleSnapshot(m)
 	}
 }
 
@@ -388,6 +461,7 @@ func (n *Node) checkVotes() {
 	n.next = map[int]uint64{}
 	n.match = map[int]uint64{}
 	n.acked = map[int]uint64{}
+	n.wait = map[int]int{}
 	n.round, n.roundSent = 0, 0
 	for _, peer := range n.config.Peers {
 		n.next[peer] = n.lastIndex() + 1 // a guess; a follower that misses entries will say so
@@ -405,11 +479,22 @@ func (n *Node) appendToOwnLog(data []byte) {
 
 // sendAppend sends a follower the entries it does not have yet. With none, it is a heartbeat.
 func (n *Node) sendAppend(peer int) {
+	if start := n.log[0].Index; n.next[peer] <= start {
+		if n.wait[peer] == 0 {
+			n.send(Message{
+				Type: InstallSnapshot, To: peer,
+				PrevIndex: n.snapshot.Index, PrevTerm: n.snapshot.Term, Data: n.snapshot.Data,
+				Round: n.round,
+			})
+			n.wait[peer] = 10 * n.config.ElectionTicks
+		}
+		n.next[peer] = start + 1
+	}
 	prev := n.next[peer] - 1
 	last, bytes := prev, 0
-	for last < n.lastIndex() && last < prev+maxEntries && bytes < maxBytes {
+	for n.wait[peer] == 0 && last < n.lastIndex() && last < prev+maxEntries && bytes < maxBytes {
 		last++
-		bytes += len(n.log[last].Data)
+		bytes += len(n.at(last).Data)
 	}
 	n.send(Message{
 		Type: Append, To: peer,
@@ -423,21 +508,24 @@ func (n *Node) sendAppend(peer int) {
 	n.next[peer] = last + 1
 }
 
-// handleAppend hears from the leader of the current term.
-func (n *Node) handleAppend(m Message) {
+// follow accepts the sender of an Append or InstallSnapshot as the leader of the current term.
+func (n *Node) follow(leader int) {
 	n.state = Follower // a candidate has lost
-	n.leader = m.From
+	n.leader = leader
 	n.votes = nil
 	n.resetTimer()
+}
 
+func (n *Node) handleAppend(m Message) {
+	n.follow(m.From)
 	// Accept the entries only if the entry before them is the same as the leader's. That entry was
 	// accepted by the same rule, and so on back to the start. So the whole log is the same.
-	if m.PrevIndex > n.lastIndex() || n.termAt(m.PrevIndex) != m.PrevTerm {
+	if !n.has(m.PrevIndex, m.PrevTerm) {
 		n.send(Message{Type: AppendReply, To: m.From, Match: n.lastPossibleMatch(m.PrevIndex), Round: m.Round})
 		return
 	}
 	for i, e := range m.Entries {
-		if e.Index <= n.lastIndex() && n.termAt(e.Index) == e.Term {
+		if n.has(e.Index, e.Term) {
 			continue // already here; do not cut the log, this can be an old message
 		}
 		if e.Index <= n.committed {
@@ -446,7 +534,8 @@ func (n *Node) handleAppend(m Message) {
 		if e.Index <= n.lastIndex() {
 			// The rest of this log came from a leader that lost its place. Cut it off. The third
 			// index makes the next append copy, because messages on their way still use this array.
-			n.log = n.log[:e.Index:e.Index]
+			keep := e.Index - n.log[0].Index
+			n.log = n.log[:keep:keep]
 			n.savedIndex = min(n.savedIndex, e.Index-1)
 			n.onDisk = min(n.onDisk, e.Index-1)
 			n.cuts++
@@ -457,6 +546,24 @@ func (n *Node) handleAppend(m Message) {
 	last := m.PrevIndex + uint64(len(m.Entries)) // after last, this log may still differ from the leader's
 	n.committed = max(n.committed, min(m.Commit, last))
 	n.checked = max(n.checked, last)
+	n.confirm(m.Round)
+}
+
+// handleSnapshot replaces everything this node has, because the entries it would need next are not
+// in the leader's log any more.
+func (n *Node) handleSnapshot(m Message) {
+	n.follow(m.From)
+	if m.PrevIndex > n.committed { // otherwise it is old
+		if !n.has(m.PrevIndex, m.PrevTerm) {
+			n.onDisk = min(n.onDisk, n.committed) // the rest of the saved log may be wrong
+			n.cuts++
+			n.startAfter(Snapshot{Index: m.PrevIndex, Term: m.PrevTerm, Data: m.Data})
+			n.installed = true
+			n.applied = m.PrevIndex
+		}
+		n.committed = m.PrevIndex
+	}
+	n.checked = max(n.checked, m.PrevIndex)
 	n.confirm(m.Round)
 }
 
@@ -494,6 +601,7 @@ func (n *Node) handleAppendReply(m Message) {
 	}
 	if m.Match > n.match[m.From] {
 		n.match[m.From] = m.Match
+		n.wait[m.From] = 0
 		n.next[m.From] = max(n.next[m.From], m.Match+1)
 		n.checkCommit()
 	}
@@ -504,7 +612,7 @@ func (n *Node) checkCommit() {
 	for index := n.lastIndex(); index > n.committed; index-- {
 		copies := 0
 		if n.onDisk >= index {
-			copies = 1
+			copies = 1 // this node's own copy
 		}
 		for _, match := range n.match {
 			if match >= index {
@@ -530,7 +638,7 @@ func (n *Node) becomeFollower(term uint64) {
 	n.votedFor = None // a new term, a new vote
 	n.leader = None
 	n.votes = nil
-	n.next, n.match, n.acked = nil, nil, nil
+	n.next, n.match, n.acked, n.wait = nil, nil, nil, nil
 	n.checked, n.confirmed = 0, 0
 }
 
@@ -549,12 +657,22 @@ func (n *Node) send(m Message) {
 
 func (n *Node) lastIndex() uint64 { return n.log[len(n.log)-1].Index }
 
-func (n *Node) termAt(index uint64) uint64 { return n.log[index].Term }
+// at returns the entry with this index. It must be in the log, or be the one right before it.
+func (n *Node) at(index uint64) Entry { return n.log[index-n.log[0].Index] }
+
+func (n *Node) termAt(index uint64) uint64 { return n.at(index).Term }
+
+// has reports whether this node has the same entry. Everything in the snapshot was committed, and a
+// committed entry is the same on every node.
+func (n *Node) has(index, term uint64) bool {
+	return index <= n.log[0].Index || index <= n.lastIndex() && n.termAt(index) == term
+}
 
 // entries returns the entries from first to last, both included.
 func (n *Node) entries(first, last uint64) []Entry {
 	if first > last {
 		return nil
 	}
-	return n.log[first : last+1 : last+1]
+	start := n.log[0].Index
+	return n.log[first-start : last-start+1 : last-start+1]
 }

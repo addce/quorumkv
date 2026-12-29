@@ -90,6 +90,8 @@ type cluster struct {
 	links       map[[2]int]*link // from, to
 	processes   []*process       // nil if the server is down
 	kills, cuts int
+
+	snapshotBytes int
 }
 
 type process struct {
@@ -98,8 +100,10 @@ type process struct {
 	ended  chan struct{}
 }
 
-func newCluster(binary, dir string, size int) *cluster {
-	c := &cluster{binary: binary, dir: dir, links: map[[2]int]*link{}, processes: make([]*process, size)}
+func newCluster(binary, dir string, size, snapshotBytes int) *cluster {
+	c := &cluster{
+		binary: binary, dir: dir, links: map[[2]int]*link{}, processes: make([]*process, size), snapshotBytes: snapshotBytes,
+	}
 	for range size {
 		l, err := net.Listen("tcp", "127.0.0.1:0") // finds a free port
 		check(err)
@@ -137,7 +141,7 @@ func (c *cluster) start(i int) {
 	check(err)
 	defer output.Close()
 	cmd := exec.Command(c.binary, "-id", fmt.Sprint(i+1), "-cluster", strings.Join(list, ","),
-		"-data", filepath.Join(c.dir, fmt.Sprint("data", i+1)))
+		"-data", filepath.Join(c.dir, fmt.Sprint("data", i+1)), "-snapshot-bytes", fmt.Sprint(c.snapshotBytes))
 	cmd.Stdout, cmd.Stderr = output, output
 	check(cmd.Start())
 	p := &process{cmd: cmd, ended: make(chan struct{})}
@@ -146,6 +150,17 @@ func (c *cluster) start(i int) {
 		cmd.Wait()
 		close(p.ended)
 	}()
+}
+
+// snapshots counts how often a server was so far behind that it got a snapshot from the leader.
+func (c *cluster) snapshots() int {
+	count := 0
+	for i := range c.addrs {
+		output, err := os.ReadFile(c.logPath(i))
+		check(err)
+		count += strings.Count(string(output), "got a snapshot")
+	}
+	return count
 }
 
 func (c *cluster) kill(i int) {

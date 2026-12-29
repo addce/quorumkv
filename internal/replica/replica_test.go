@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +23,8 @@ type group struct {
 	addrs   map[int]string
 	running map[int]*Replica
 	servers map[int]*http.Server
+
+	snapshotBytes int64
 }
 
 func newGroup(t *testing.T, size int) *group {
@@ -52,7 +56,9 @@ func (g *group) start(id int, l net.Listener) {
 			g.t.Fatal(err)
 		}
 	}
-	r, err := Open(Options{ID: id, Addrs: g.addrs, Dir: filepath.Join(g.dir, fmt.Sprint(id)), Tick: 5 * time.Millisecond})
+	r, err := Open(Options{
+		ID: id, Addrs: g.addrs, Dir: filepath.Join(g.dir, fmt.Sprint(id)), Tick: 5 * time.Millisecond, SnapshotBytes: g.snapshotBytes,
+	})
 	if err != nil {
 		g.t.Fatal(err)
 	}
@@ -65,6 +71,18 @@ func (g *group) stop(id int) {
 		g.servers[id].Close()
 		r.Close()
 		delete(g.running, id)
+	}
+}
+
+// waitFor waits until every running server fulfills the condition.
+func (g *group) waitFor(what string, condition func(Status) bool) {
+	g.t.Helper()
+	for id, r := range g.running {
+		for end := time.Now().Add(10 * time.Second); !condition(r.Status()); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				g.t.Fatalf("server %d: not %s after 10 s: %+v", id, what, r.Status())
+			}
+		}
 	}
 }
 
@@ -200,6 +218,8 @@ func TestOneOfThreeRefuses(t *testing.T) {
 func TestFollowerNamesTheLeader(t *testing.T) {
 	g := newGroup(t, 3)
 	g.put("city", "Madison")
+	// The third server may not have heard from the leader yet.
+	g.waitFor("following a leader", func(s Status) bool { return s.Leader != raft.None })
 	leader := g.leader()
 	for id, r := range g.running {
 		if id == leader {
@@ -243,13 +263,13 @@ func (r *recorder) send(m raft.Message) { r.sent = append(r.sent, m) }
 // A vote that is not on the disk must not be sent. After a crash the server would forget it,
 // vote again in the same term, and that term could get two leaders.
 func TestNoVoteIsSentIfTheDiskFails(t *testing.T) {
-	d, _, _, err := openDisk(t.TempDir(), true)
+	d, _, err := openDisk(t.TempDir(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	d.log.Close() // from now on, every write fails
 	sent := &recorder{}
-	r := &Replica{network: sent, toDisk: make(chan []raft.Ready, 1), saved: make(chan saved, 1)}
+	r := &Replica{disk: d, network: sent, options: Options{SnapshotBytes: 1}, toDisk: make(chan []raft.Ready, 1), saved: make(chan saved, 1)}
 	r.handle(raft.Ready{
 		Save: true, State: raft.HardState{Term: 5, VotedFor: 2},
 		AfterSave: []raft.Message{{Type: raft.VoteReply, From: 1, To: 2, Term: 5, OK: true}},
@@ -258,7 +278,7 @@ func TestNoVoteIsSentIfTheDiskFails(t *testing.T) {
 		t.Fatalf("sent %v before the vote was on the disk", sent.sent)
 	}
 	close(r.toDisk)
-	r.runDisk(d)
+	r.runDisk()
 	if err := r.finishSave(<-r.saved); err == nil {
 		t.Error("finishSave returned nil, but the disk is broken")
 	}
@@ -269,7 +289,7 @@ func TestNoVoteIsSentIfTheDiskFails(t *testing.T) {
 
 // Everything that comes up while the disk is busy is saved together afterwards, in order.
 func TestWritesShareOneFlush(t *testing.T) {
-	r := &Replica{network: &recorder{}, toDisk: make(chan []raft.Ready, 1), saved: make(chan saved, 1)}
+	r := &Replica{network: &recorder{}, options: Options{SnapshotBytes: 1}, toDisk: make(chan []raft.Ready, 1), saved: make(chan saved, 1)}
 	for i := range uint64(5) {
 		r.handle(raft.Ready{Entries: []raft.Entry{{Index: i + 1, Term: 1}}})
 	}
@@ -286,5 +306,195 @@ func TestWritesShareOneFlush(t *testing.T) {
 		if ready.Entries[0].Index != uint64(i+2) {
 			t.Fatalf("second flush: %v; want entries 2 to 5 in order", second)
 		}
+	}
+}
+
+func TestLogIsShortened(t *testing.T) {
+	g := newGroup(t, 3)
+	g.putMany(0, 200) // before the limit is set, so nothing happens yet
+	for id := range g.addrs {
+		g.stop(id)
+	}
+	g.snapshotBytes = 2000
+	for id := range g.addrs {
+		g.start(id, nil)
+	}
+	g.putMany(200, 400)
+	g.waitFor("done with a snapshot", func(s Status) bool { return s.SnapshotAt > 200 })
+	for id := range g.addrs {
+		g.stop(id)
+		file := filepath.Join(g.dir, fmt.Sprint(id), "raft-log")
+		if info, err := os.Stat(file); err != nil || info.Size() > 10_000 {
+			t.Errorf("%s has %v bytes after 400 changes; want less than 10,000 (%v)", file, info.Size(), err)
+		}
+		if files, _ := filepath.Glob(filepath.Join(g.dir, fmt.Sprint(id), "snapshot-*")); len(files) > 2 {
+			t.Errorf("old snapshots are still there: %v", files)
+		}
+	}
+	for id := range g.addrs {
+		g.start(id, nil)
+	}
+	g.waitFor("back with all keys", func(s Status) bool { return s.Keys == 400 })
+	for i := range 400 {
+		g.want(fmt.Sprint("key", i), fmt.Sprint(i))
+	}
+}
+
+func TestLateServerGetsASnapshot(t *testing.T) {
+	g := newGroup(t, 3)
+	g.put("deleted", "x")
+	g.waitFor("ready", func(s Status) bool { return s.Keys == 1 })
+	late := g.leader()%3 + 1
+	g.stop(late)
+	for id := range g.addrs { // the others get a small limit
+		if id != late {
+			g.stop(id)
+		}
+	}
+	g.snapshotBytes = 2000
+	for id := range g.addrs {
+		if id != late {
+			g.start(id, nil)
+		}
+	}
+	g.do(func(ctx context.Context, r *Replica) error {
+		_, err := r.Delete(ctx, "deleted")
+		return err
+	})
+	g.putMany(0, 300)
+	g.waitFor("done with a snapshot", func(s Status) bool { return s.SnapshotAt > 100 })
+	g.start(late, nil)
+	g.waitFor("in step", func(s Status) bool { return s.Keys == 300 })
+	if at := g.running[late].Status().SnapshotAt; at < 100 {
+		t.Errorf("the late server has all keys, but its snapshot is at %d", at)
+	}
+	g.stop(late)
+	g.start(late, nil) // now from its own disk
+	g.waitFor("back with all keys", func(s Status) bool { return s.Keys == 300 })
+}
+
+func (g *group) putMany(from, to int) {
+	g.t.Helper()
+	for i := from; i < to; i++ {
+		g.put(fmt.Sprint("key", i), fmt.Sprint(i))
+	}
+}
+
+// If the snapshot cannot be saved, the old log is all that is left, so it must stay.
+func TestLogStaysIfTheSnapshotFails(t *testing.T) {
+	dir := t.TempDir()
+	d, _, err := openDisk(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.save([]raft.Ready{{Entries: []raft.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}}}}); err != nil {
+		t.Fatal(err)
+	}
+	// A folder with this name makes the snapshot fail.
+	if err := os.MkdirAll(filepath.Join(dir, "snapshot-9.tmp", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err = d.save([]raft.Ready{{Rewrite: true, Snapshot: &raft.Snapshot{Index: 9, Term: 2, Data: []byte("data")}, Start: raft.Entry{Index: 9, Term: 2}}})
+	if err == nil {
+		t.Fatal("save returned nil, but the snapshot is not on the disk")
+	}
+	d.log.Close()
+	d, found, err := openDisk(dir, true)
+	if err != nil {
+		t.Fatalf("after a restart: %v", err)
+	}
+	defer d.log.Close()
+	if len(found.Entries) != 2 {
+		t.Fatalf("after a restart the log has %d entries; want 2", len(found.Entries))
+	}
+}
+
+// Everything that is written has to come back after a restart.
+func TestDiskRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	d, _, err := openDisk(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := func(index, term uint64) raft.Entry {
+		return raft.Entry{Index: index, Term: term, Data: []byte(fmt.Sprint("change ", index, " of term ", term))}
+	}
+	for _, r := range []raft.Ready{
+		{Save: true, State: raft.HardState{Term: 1, VotedFor: 2}, Entries: []raft.Entry{entry(1, 1), entry(2, 1), entry(3, 1)}},
+		{Entries: []raft.Entry{entry(3, 2), entry(4, 2)}}, // replaces entry 3
+		{Rewrite: true, State: raft.HardState{Term: 2, VotedFor: 3}, Start: raft.Entry{Index: 2, Term: 1}, Entries: []raft.Entry{entry(3, 2), entry(4, 2)}},
+		{Entries: []raft.Entry{entry(5, 2)}},
+		{Save: true, State: raft.HardState{Term: 4}, Entries: []raft.Entry{entry(4, 4)}}, // replaces entries 4 and 5
+	} {
+		if r.Rewrite {
+			if err := d.saveSnapshot(raft.Snapshot{Index: 2, Term: 1, Data: []byte("data")}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := d.save([]raft.Ready{r}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.log.Close()
+	d, found, err := openDisk(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.log.Close()
+	want := raft.Disk{
+		State:    raft.HardState{Term: 4},
+		Snapshot: raft.Snapshot{Index: 2, Term: 1, Data: []byte("data")},
+		Start:    raft.Entry{Index: 2, Term: 1},
+		Entries:  []raft.Entry{entry(3, 2), entry(4, 4)},
+	}
+	found.Start.Data = nil
+	if !reflect.DeepEqual(found, want) {
+		t.Fatalf("found %+v; want %+v", found, want)
+	}
+}
+
+// Changes that come while a snapshot is being written belong to the log, not to the snapshot.
+// Otherwise they would be applied twice after a restart.
+func TestSnapshotDoesNotChangeWhileItIsWritten(t *testing.T) {
+	d, _, err := openDisk(t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.log.Close()
+	r := &Replica{disk: d, options: Options{SnapshotBytes: 1}, logBytes: 1, data: map[string]string{}, snapshots: make(chan snapshotSaved, 1)}
+	for i := range 10_000 {
+		r.data[fmt.Sprint("key", i)] = "old"
+	}
+	r.startSnapshot()
+	for i := range 10_000 {
+		r.data[fmt.Sprint("key", i)] = "new"
+	}
+	data, err := decodeData((<-r.snapshots).snapshot.Data)
+	if err != nil || len(data) != 10_000 {
+		t.Fatalf("%d keys, %v; want 10,000", len(data), err)
+	}
+	for key, value := range data {
+		if value != "old" {
+			t.Fatalf("%s = %q in the snapshot; want the value from the start", key, value)
+		}
+	}
+}
+
+// The loop shortens the log when it hears that the snapshot is saved. So it must not hear that too early.
+func TestFailedSnapshotIsReported(t *testing.T) {
+	dir := t.TempDir()
+	d, _, err := openDisk(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.log.Close()
+	// A folder with this name makes the snapshot fail.
+	if err := os.MkdirAll(filepath.Join(dir, "snapshot-5.tmp", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &Replica{disk: d, options: Options{SnapshotBytes: 1}, logBytes: 1, applied: raft.Entry{Index: 5, Term: 1}, snapshots: make(chan snapshotSaved, 1)}
+	r.startSnapshot()
+	if s := <-r.snapshots; s.err == nil {
+		t.Fatal("the loop would shorten the log now, but the snapshot is not on the disk")
 	}
 }

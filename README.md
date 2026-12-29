@@ -13,7 +13,7 @@ It keeps the same data on several machines with the Raft consensus algorithm, so
 - [x] Three real servers, with reads that are never out of date
 - [x] Fault tests: kill servers and cut the network, and check every answer with Porcupine
 - [x] Reads and messages that do not wait for the disk
-- [ ] Shared rate limits and cache for [H-1B Job Copilot](https://github.com/addce/h1b-copilot)
+- [x] Snapshots keep the log short, and bring a server that was away up to date
 - [ ] Comparison with etcd
 
 ## How a write survives a crash
@@ -33,6 +33,8 @@ One of the servers is the leader. It writes a change to its log and sends it to 
 - **Any server can be asked.** A follower redirects the client to the leader.
 - **Reads are never out of date.** A leader that is cut off from the others may not know that there is a new one. So before it answers a read, a majority has to confirm that it still leads. Many reads share one such check.
 - **All disks work at the same time.** The leader sends a change to the others before its own disk is done. A server counts toward the majority only when the change is on its own disk, and that holds for the leader too.
+- **The log stays short.** When it reaches 64 MB, a server saves a snapshot of all data and drops the old entries. It does that in the background with a copy of the data, so clients do not wait. The snapshot is on the disk before the log gets shorter, so a crash in between loses nothing.
+- **A server that was away too long gets a snapshot.** The leader may not have the entries it needs any more. Then it sends its whole snapshot, over a separate connection, so that heartbeats do not wait behind it.
 - **One loop, and it never waits.** The Raft state and the data belong to a single goroutine, so this part has no locks. A second goroutine writes to the disk. Reads go on in the meantime, and changes that arrive in the meantime share the next flush.
 
 ## How Raft is tested
@@ -41,7 +43,7 @@ One of the servers is the leader. It writes a change to its log and sends it to 
 
 ## How the real servers are tested
 
-`make chaos` starts three server processes and ten clients. While the clients read and write, it kills servers with `kill -9` and cuts the network between them, sometimes in one direction only. It records every operation. Then [Porcupine](https://github.com/anishathalye/porcupine) checks that the answers are linearizable: there must be one order of all operations that explains every answer, and it must respect real time. A lost write, an old value or a read that goes back would break that.
+`make chaos` starts three server processes and ten clients. While the clients read and write, it kills servers with `kill -9` and cuts the network between them, sometimes in one direction only. The servers take a snapshot every 20 KB, so many of them come back and need one. The test records every operation. Then [Porcupine](https://github.com/anishathalye/porcupine) checks that the answers are linearizable: there must be one order of all operations that explains every answer, and it must respect real time. A lost write, an old value or a read that goes back would break that.
 
 I tested the test as well, by planting five bugs, such as a leader that answers reads without asking the others. It found all five within two rounds.
 
@@ -107,6 +109,6 @@ make chaos     # kill servers, cut the network, and check every answer
 
 ## Limits
 
-- The log of a replicated server is never shortened yet, so a restart takes longer over time.
+- All data must fit in memory twice, because each server keeps its last snapshot there. The leader sends it in one piece.
 - The list of servers is fixed.
 - The servers trust each other, so they belong in a private network.

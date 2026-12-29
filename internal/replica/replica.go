@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -39,6 +41,8 @@ type Options struct {
 	Dir     string
 	NoFsync bool
 	Tick    time.Duration // 0 means 15 ms: heartbeats every 30 ms, elections after 150 to 285 ms of silence
+	// SnapshotBytes is the log size that triggers a snapshot. 0 means 64 MB.
+	SnapshotBytes int64
 }
 
 // Status is a short report for people and tests.
@@ -50,6 +54,8 @@ type Status struct {
 	LeaderAddr string `json:"leader_addr"`
 	Committed  uint64 `json:"committed"`
 	Keys       int    `json:"keys"`
+	LogBytes   int64  `json:"log_bytes"`   // changes since the last snapshot
+	SnapshotAt uint64 `json:"snapshot_at"` // the last entry in the snapshot
 }
 
 // request is one waiting caller of Get, Put or Delete.
@@ -68,34 +74,46 @@ type result struct {
 }
 
 type Replica struct {
-	options Options
-	inbox   chan raft.Message
-	changes chan *request
-	reads   chan *request
-	stop    chan struct{}
-	done    chan struct{}
-	failure error // why the replica stopped; set before done is closed
-	status  atomic.Pointer[Status]
+	options    Options
+	inbox      chan raft.Message
+	changes    chan *request
+	reads      chan *request
+	stop       chan struct{}
+	done       chan struct{}
+	background sync.WaitGroup // goroutines that write to the disk
+	failure    error          // why the replica stopped; set before done is closed
+	status     atomic.Pointer[Status]
 
-	toDisk chan []raft.Ready // work for the disk goroutine
-	saved  chan saved        // its answers
+	toDisk    chan []raft.Ready  // work for the disk goroutine
+	saved     chan saved         // its answers
+	snapshots chan snapshotSaved // answers of the goroutine that writes a snapshot
 
 	// Only the run goroutine uses the rest, so nothing here needs a lock.
-	node    *raft.Node
-	unsaved []raft.Ready // what to save next
-	busy    bool         // the disk goroutine is working
-	network interface{ send(raft.Message) }
-	data    map[string]string
-	saving  map[uint64]*request // changes by their index in the log
-	reading []*request          // reads that wait for their round
-	early   []*request          // reads that came before the leader was ready for them
-	ledTerm uint64              // the term in which this node was the leader in the last loop, or 0
+	node     *raft.Node
+	disk     *disk
+	unsaved  []raft.Ready  // what to save next
+	busy     bool          // the disk goroutine is working
+	logBytes int64         // size of the changes in data that are not in the last snapshot
+	snapshot raft.Snapshot // the last one; the log starts after it
+	writing  bool          // a goroutine is writing the next one
+	applied  raft.Entry    // the last entry that is in data
+	network  interface{ send(raft.Message) }
+	data     map[string]string
+	saving   map[uint64]*request // changes by their index in the log
+	reading  []*request          // reads that wait for their round
+	early    []*request          // reads that came before the leader was ready for them
+	ledTerm  uint64              // the term in which this node was the leader in the last loop, or 0
 }
 
 // saved says that these writes are on the disk, unless err is set.
 type saved struct {
 	writes []raft.Ready
 	err    error
+}
+
+type snapshotSaved struct {
+	snapshot raft.Snapshot
+	err      error
 }
 
 // Open loads what the server saved before and joins the others.
@@ -106,11 +124,19 @@ func Open(options Options) (*Replica, error) {
 	if options.Tick == 0 {
 		options.Tick = 15 * time.Millisecond
 	}
+	if options.SnapshotBytes == 0 {
+		options.SnapshotBytes = 64 << 20
+	}
 	if err := os.MkdirAll(options.Dir, 0o755); err != nil {
 		return nil, err
 	}
-	d, state, entries, err := openDisk(options.Dir, !options.NoFsync)
+	d, found, err := openDisk(options.Dir, !options.NoFsync)
 	if err != nil {
+		return nil, err
+	}
+	data, err := decodeData(found.Snapshot.Data)
+	if err != nil {
+		d.log.Close()
 		return nil, err
 	}
 	var peers []int
@@ -121,24 +147,29 @@ func Open(options Options) (*Replica, error) {
 	}
 	slices.Sort(peers)
 	r := &Replica{
-		options: options,
-		inbox:   make(chan raft.Message, 1024),
-		changes: make(chan *request, 1024),
-		reads:   make(chan *request, 1024),
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
-		toDisk:  make(chan []raft.Ready, 1),
-		saved:   make(chan saved, 1),
+		options:   options,
+		inbox:     make(chan raft.Message, 1024),
+		changes:   make(chan *request, 1024),
+		reads:     make(chan *request, 1024),
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+		toDisk:    make(chan []raft.Ready, 1),
+		saved:     make(chan saved, 1),
+		snapshots: make(chan snapshotSaved, 1),
 		node: raft.New(raft.Config{
 			ID: options.ID, Peers: peers, ElectionTicks: 10, HeartbeatTicks: 2, Rand: rand.IntN,
-		}, state, entries),
-		data:   map[string]string{},
-		saving: map[uint64]*request{},
+		}, found),
+		disk:     d,
+		data:     data,
+		snapshot: found.Snapshot,
+		applied:  raft.Entry{Index: found.Snapshot.Index, Term: found.Snapshot.Term},
+		saving:   map[uint64]*request{},
 	}
 	r.network = newNetwork(options.ID, options.Addrs, r.stop)
 	r.publish()
-	log.Printf("node %d: loaded term %d and %d log entries", options.ID, state.Term, len(entries))
-	go r.run(d)
+	log.Printf("node %d: loaded term %d, %d keys from a snapshot up to entry %d, and %d log entries",
+		options.ID, found.State.Term, len(data), found.Snapshot.Index, len(found.Entries))
+	go r.run()
 	return r, nil
 }
 
@@ -195,15 +226,15 @@ func (r *Replica) Close() error {
 
 // run is the only goroutine that touches the node and the data. It never waits for the disk or
 // the network, so it can always answer other servers and clients.
-func (r *Replica) run(d *disk) {
-	diskDone := make(chan struct{})
+func (r *Replica) run() {
+	r.background.Add(1)
 	go func() {
-		r.runDisk(d)
-		close(diskDone)
+		defer r.background.Done()
+		r.runDisk()
 	}()
 	defer func() {
 		close(r.toDisk)
-		<-diskDone
+		r.background.Wait()
 		close(r.done)
 	}()
 	ticker := time.NewTicker(r.options.Tick)
@@ -222,6 +253,11 @@ func (r *Replica) run(d *disk) {
 			if r.failure = r.finishSave(s); r.failure != nil {
 				return // without its disk, a server must not take part any more
 			}
+		case s := <-r.snapshots:
+			if r.failure = s.err; r.failure != nil {
+				return
+			}
+			r.finishSnapshot(s.snapshot)
 		case <-r.stop:
 			return
 		}
@@ -254,6 +290,11 @@ func (r *Replica) takeWaiting() {
 // handle does what Raft asks for, see raft.Ready.
 func (r *Replica) handle(ready raft.Ready) error {
 	r.sendAll(ready.Messages)
+	if ready.Snapshot != nil {
+		if err := r.install(*ready.Snapshot); err != nil {
+			return err
+		}
+	}
 	if err := r.applyAll(ready.Committed); err != nil {
 		return err
 	}
@@ -262,6 +303,7 @@ func (r *Replica) handle(ready raft.Ready) error {
 		r.unsaved = append(r.unsaved, ready)
 	}
 	r.startSave()
+	r.startSnapshot()
 	return nil
 }
 
@@ -288,12 +330,54 @@ func (r *Replica) finishSave(s saved) error {
 	return nil
 }
 
-// runDisk is the only goroutine that writes to the disk.
-func (r *Replica) runDisk(d *disk) {
-	defer d.log.Close()
+// runDisk is the only goroutine that writes to the log.
+func (r *Replica) runDisk() {
+	defer func() { r.disk.log.Close() }()
 	for writes := range r.toDisk {
-		r.saved <- saved{writes, d.save(writes)}
+		r.saved <- saved{writes, r.disk.save(writes)}
 	}
+}
+
+// startSnapshot starts to save all data when the log has become too long. After that, the log does
+// not need its old entries any more. The log must also be longer than the last snapshot. Otherwise a
+// server with much data would write snapshots all the time.
+func (r *Replica) startSnapshot() {
+	if r.writing || r.logBytes < max(r.options.SnapshotBytes, int64(len(r.snapshot.Data))) {
+		return
+	}
+	r.logBytes = 0
+	r.writing = true
+	s := raft.Snapshot{Index: r.applied.Index, Term: r.applied.Term}
+	data := maps.Clone(r.data) // the loop goes on and changes r.data
+	r.background.Add(1)
+	go func() {
+		defer r.background.Done()
+		s.Data = encodeData(data)
+		// When the loop gets this message, it drops the old log entries.
+		err := r.disk.saveSnapshot(s)
+		r.snapshots <- snapshotSaved{s, err}
+	}()
+}
+
+// finishSnapshot shortens the log, now that the snapshot is on the disk.
+func (r *Replica) finishSnapshot(s raft.Snapshot) {
+	r.writing = false
+	if s.Index > r.snapshot.Index { // otherwise, a newer one came from the leader in the meantime
+		r.snapshot = s
+		r.node.Compact(s)
+	}
+}
+
+// install replaces all data with a snapshot from the leader.
+func (r *Replica) install(s raft.Snapshot) error {
+	data, err := decodeData(s.Data)
+	if err != nil {
+		return err
+	}
+	log.Printf("node %d: got a snapshot up to entry %d from the leader", r.options.ID, s.Index)
+	r.data, r.snapshot = data, s
+	r.applied, r.logBytes = raft.Entry{Index: s.Index, Term: s.Term}, 0
+	return nil
 }
 
 func (r *Replica) sendAll(messages []raft.Message) {
@@ -326,6 +410,8 @@ func (r *Replica) applyAll(entries []raft.Entry) error {
 			}
 			q.result <- res
 		}
+		r.applied = raft.Entry{Index: e.Index, Term: e.Term}
+		r.logBytes += entryBytes + int64(len(e.Data))
 	}
 	return nil
 }
@@ -412,5 +498,6 @@ func (r *Replica) publish() {
 		ID: r.options.ID, State: r.node.State().String(), Term: r.node.Term(),
 		Leader: leader, LeaderAddr: r.options.Addrs[leader],
 		Committed: r.node.Committed(), Keys: len(r.data),
+		LogBytes: r.logBytes, SnapshotAt: r.snapshot.Index,
 	})
 }

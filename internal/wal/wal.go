@@ -15,6 +15,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
@@ -127,6 +128,42 @@ func (l *Log) Append(payloads ...[]byte) error {
 	}
 	l.size += int64(len(buf))
 	return nil
+}
+
+// Create makes a new log with these records, which takes the place of the one at path. A crash at any
+// point leaves either the old log or the new one, never half of one. The caller closes the old one.
+func Create(path string, fsync bool, payloads ...[]byte) (*Log, error) {
+	temp := path + ".tmp"
+	if err := os.Remove(temp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	log, _, err := Open(temp, true, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err = log.Append(payloads...); err == nil {
+		err = Rename(temp, path)
+	}
+	if err != nil {
+		log.Close()
+		return nil, err
+	}
+	log.fsync = fsync
+	return log, nil
+}
+
+// Rename gives a finished file its real name, and returns when the new name is on the disk.
+func Rename(from, to string) error {
+	if err := os.Rename(from, to); err != nil {
+		return err
+	}
+	// The name is part of the directory, which needs its own flush.
+	dir, err := os.Open(filepath.Dir(to))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 // Reset empties the log. Call it only after its records are safe somewhere else.

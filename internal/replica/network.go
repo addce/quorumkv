@@ -17,18 +17,22 @@ const Path = "/raft"
 const maxWaiting = 4096 // messages per peer
 
 // network sends messages to the other nodes over HTTP. Losing some is fine: Raft sends again.
+//
+// A snapshot can be large. It has its own connection, so that heartbeats do not wait behind it.
 type network struct {
-	queues map[int]chan raft.Message
-	client *http.Client
+	queues    map[int]chan raft.Message
+	snapshots map[int]chan raft.Message
 }
 
 func newNetwork(self int, addrs map[int]string, stop <-chan struct{}) *network {
-	n := &network{queues: map[int]chan raft.Message{}, client: &http.Client{Timeout: 2 * time.Second}}
+	n := &network{queues: map[int]chan raft.Message{}, snapshots: map[int]chan raft.Message{}}
+	client, slowClient := &http.Client{Timeout: 2 * time.Second}, &http.Client{Timeout: time.Minute}
 	for id, addr := range addrs {
 		if id != self {
-			queue := make(chan raft.Message, maxWaiting)
-			n.queues[id] = queue
-			go n.deliver("http://"+addr+Path, queue, stop)
+			n.queues[id] = make(chan raft.Message, maxWaiting)
+			n.snapshots[id] = make(chan raft.Message) // no queue: while one is on its way, others are dropped
+			go deliver(client, "http://"+addr+Path, n.queues[id], stop)
+			go deliver(slowClient, "http://"+addr+Path, n.snapshots[id], stop)
 		}
 	}
 	return n
@@ -36,15 +40,19 @@ func newNetwork(self int, addrs map[int]string, stop <-chan struct{}) *network {
 
 // send never waits. If a peer is too slow or down, its messages are dropped.
 func (n *network) send(m raft.Message) {
+	queue := n.queues[m.To]
+	if m.Type == raft.InstallSnapshot {
+		queue = n.snapshots[m.To]
+	}
 	select {
-	case n.queues[m.To] <- m:
+	case queue <- m:
 	default:
 	}
 }
 
 // deliver sends the messages for one peer in order. What arrives during one request goes out
 // together in the next one.
-func (n *network) deliver(url string, queue <-chan raft.Message, stop <-chan struct{}) {
+func deliver(client *http.Client, url string, queue <-chan raft.Message, stop <-chan struct{}) {
 	for {
 		var batch []raft.Message
 		select {
@@ -60,7 +68,7 @@ func (n *network) deliver(url string, queue <-chan raft.Message, stop <-chan str
 		if err := gob.NewEncoder(&body).Encode(batch); err != nil {
 			panic(err) // the types are fixed, so this is a bug
 		}
-		resp, err := n.client.Post(url, "application/octet-stream", &body)
+		resp, err := client.Post(url, "application/octet-stream", &body)
 		if err != nil {
 			continue
 		}

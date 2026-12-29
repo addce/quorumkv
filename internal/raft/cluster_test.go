@@ -1,7 +1,9 @@
 package raft
 
 import (
+	"bytes"
 	"fmt"
+	"hash/fnv"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -19,6 +21,7 @@ type cluster struct {
 	flying   []flight
 	dropRate float64
 	slowest  int            // a write to a disk takes up to this many ticks
+	compact  int            // a node starts a snapshot when it applied this many entries since the last; 0 means never
 	group    map[int]int    // nodes with different groups cannot talk to each other
 	leaders  map[uint64]int // term -> the leader seen in that term
 
@@ -27,6 +30,7 @@ type cluster struct {
 	proposals int
 	reads     []read
 	readsDone int
+	installed int // snapshots that a follower got from its leader
 }
 
 type read struct {
@@ -36,29 +40,47 @@ type read struct {
 	must  int // how many entries were committed when the read started
 }
 
-// disk is slow, and one write waits for the one before it.
+// disk is slow, and one write waits for the one before it. But a snapshot of the node's own data
+// is written at the same time, because in the real server another goroutine does it.
 type disk struct {
-	state   HardState
-	entries []Entry
-	writes  []write
+	Disk
+	writes   []write
+	snapshot *write
 }
 
 type write struct {
-	done  int // tick
-	ready Ready
+	done     int // tick
+	ready    Ready
+	snapshot Snapshot
 }
 
-// save makes the first count records of r permanent: the state, then one entry after the other.
-func (d *disk) save(r Ready, count int) {
-	if r.Save && count > 0 {
-		d.state = r.State
-		count--
+// steps returns what the write does, in order. A crash can come between any two steps.
+func (d *disk) steps(r Ready) []func() {
+	var steps []func()
+	if r.Snapshot != nil {
+		steps = append(steps, func() { d.saveSnapshot(*r.Snapshot) })
 	}
-	for _, e := range r.Entries[:min(count, len(r.Entries))] {
-		if int(e.Index) > len(d.entries)+1 {
-			panic(fmt.Sprintf("saves entry %d, but the disk ends at %d", e.Index, len(d.entries)))
-		}
-		d.entries = append(d.entries[:e.Index-1:e.Index-1], e)
+	if r.Rewrite { // a new file gets its name only when it is complete
+		return append(steps, func() { d.State, d.Start, d.Entries = r.State, r.Start, slices.Clone(r.Entries) })
+	}
+	if r.Save {
+		steps = append(steps, func() { d.State = r.State })
+	}
+	for _, e := range r.Entries {
+		steps = append(steps, func() {
+			before := e.Index - d.Start.Index - 1
+			if before > uint64(len(d.Entries)) {
+				panic(fmt.Sprintf("saves entry %d, but the disk has %d entries after %d", e.Index, len(d.Entries), d.Start.Index))
+			}
+			d.Entries = append(d.Entries[:before:before], e)
+		})
+	}
+	return steps
+}
+
+func (d *disk) saveSnapshot(s Snapshot) {
+	if s.Index > d.Snapshot.Index {
+		d.Snapshot = s
 	}
 }
 
@@ -86,9 +108,28 @@ func newCluster(t *testing.T, size int, seed uint64) *cluster {
 func (c *cluster) start(id int) {
 	peers := slices.DeleteFunc(slices.Clone(c.ids), func(other int) bool { return other == id })
 	d := c.disk[id]
-	c.applied[id] = 0 // the data in memory is gone; the node applies its log again
+	// The data in memory is gone. The node starts with its snapshot and applies the rest of its log.
+	c.load(id, d.Snapshot)
 	c.nodes[id] = New(Config{ID: id, Peers: peers, ElectionTicks: 10, HeartbeatTicks: 2, Rand: c.random.IntN},
-		d.state, slices.Clone(d.entries))
+		Disk{d.State, d.Snapshot, d.Start, slices.Clone(d.Entries)})
+}
+
+// data stands for the data after the first count committed entries.
+func (c *cluster) data(count int) []byte {
+	hash := fnv.New64()
+	for _, e := range c.committed[:count] {
+		fmt.Fprint(hash, e.Index, e.Term, string(e.Data), ";")
+	}
+	return hash.Sum(nil)
+}
+
+// load replaces the data of a node with a snapshot.
+func (c *cluster) load(id int, s Snapshot) {
+	c.t.Helper()
+	if s.Index > 0 && !bytes.Equal(s.Data, c.data(int(s.Index))) {
+		c.t.Fatalf("seed %d, tick %d: node %d gets a snapshot with wrong data for entry %d", c.seed, c.now, id, s.Index)
+	}
+	c.applied[id] = int(s.Index)
 }
 
 // propose sends a new change to every node that thinks it is the leader.
@@ -106,15 +147,20 @@ func (c *cluster) propose() {
 func (c *cluster) crash(id int) {
 	delete(c.nodes, id)
 	d := c.disk[id]
+	if d.snapshot != nil && c.random.IntN(2) == 0 {
+		d.saveSnapshot(d.snapshot.snapshot)
+	}
 	for _, w := range d.writes {
-		all := len(w.ready.Entries) + 1
-		count := c.random.IntN(all + 1)
-		d.save(w.ready, count)
-		if count < all {
+		steps := d.steps(w.ready)
+		count := c.random.IntN(len(steps) + 1)
+		for _, step := range steps[:count] {
+			step()
+		}
+		if count < len(steps) {
 			break
 		}
 	}
-	d.writes = nil
+	d.writes, d.snapshot = nil, nil
 }
 
 // run lets time pass: every node ticks, and messages arrive after 1 to 3 ticks, or never.
@@ -153,10 +199,31 @@ func (c *cluster) finishWrites(n *Node) {
 	for len(d.writes) > 0 && d.writes[0].done <= c.now {
 		r := d.writes[0].ready
 		d.writes = d.writes[1:]
-		d.save(r, len(r.Entries)+1)
+		for _, step := range d.steps(r) {
+			step()
+		}
 		c.send(r.AfterSave)
 		n.Saved(r)
 		c.handle(n)
+	}
+	if d.snapshot != nil && d.snapshot.done <= c.now {
+		s := d.snapshot.snapshot
+		d.snapshot = nil
+		d.saveSnapshot(s)
+		n.Compact(s)
+		c.handle(n)
+	}
+}
+
+// startSnapshot starts to write a snapshot when the log has become long enough.
+func (c *cluster) startSnapshot(n *Node) {
+	d, applied := c.disk[n.ID()], c.applied[n.ID()]
+	if c.compact == 0 || d.snapshot != nil || applied < int(n.log[0].Index)+c.compact {
+		return
+	}
+	d.snapshot = &write{
+		done:     c.now + c.random.IntN(3*c.slowest+1),
+		snapshot: Snapshot{Index: uint64(applied), Term: c.committed[applied-1].Term, Data: c.data(applied)},
 	}
 }
 
@@ -191,7 +258,7 @@ func (c *cluster) handle(n *Node) {
 		if len(d.writes) > 0 {
 			done = max(done, d.writes[len(d.writes)-1].done)
 		}
-		d.writes = append(d.writes, write{done, r})
+		d.writes = append(d.writes, write{done: done, ready: r})
 	}
 
 	// Rule 1: a term has at most one leader.
@@ -201,7 +268,15 @@ func (c *cluster) handle(n *Node) {
 		}
 		c.leaders[n.Term()] = n.ID()
 	}
-	// Rule 2: all nodes apply the same entries in the same order. This also holds after a crash.
+	// Rule 2: all nodes apply the same entries in the same order. This also holds after a crash, and
+	// after a snapshot that stands for many entries.
+	if r.Snapshot != nil {
+		if int(r.Snapshot.Index) <= c.applied[n.ID()] {
+			c.t.Fatalf("seed %d, tick %d: node %d goes back from entry %d to %d", c.seed, c.now, n.ID(), c.applied[n.ID()], r.Snapshot.Index)
+		}
+		c.load(n.ID(), *r.Snapshot)
+		c.installed++
+	}
 	for _, e := range r.Committed {
 		i := c.applied[n.ID()]
 		c.applied[n.ID()]++
@@ -215,6 +290,7 @@ func (c *cluster) handle(n *Node) {
 				c.seed, c.now, e.Index, n.ID(), e.Data, e.Term, first.Data, first.Term)
 		}
 	}
+	c.startSnapshot(n)
 	// Rule 3: a read sees every write that was committed anywhere before the read started.
 	c.reads = slices.DeleteFunc(c.reads, func(q read) bool {
 		if q.node != n || q.term != n.Term() || r.ReadRound < q.round {

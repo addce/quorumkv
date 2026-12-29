@@ -28,6 +28,7 @@ func main() {
 	seconds := flag.Int("seconds", 5, "how long to attack in each round")
 	clients := flag.Int("clients", 10, "clients at the same time")
 	size := flag.Int("servers", 3, "servers in the cluster")
+	snapshotBytes := flag.Int("snapshot-bytes", 20_000, "log size that triggers a snapshot; small, so that it happens often")
 	flag.Parse()
 
 	temp, err := os.MkdirTemp("", "chaos")
@@ -38,18 +39,18 @@ func main() {
 	build.Stderr = os.Stderr
 	check(build.Run())
 
-	kills, cuts, operations, undecided := 0, 0, 0, 0
+	kills, cuts, snapshots, operations, undecided := 0, 0, 0, 0, 0
 	for round := 1; round <= *rounds; round++ {
 		dir := filepath.Join(temp, fmt.Sprint("round", round))
 		check(os.Mkdir(dir, 0o755))
-		c := newCluster(binary, dir, *size)
+		c := newCluster(binary, dir, *size, *snapshotBytes)
 		h := attack(c, *clients, time.Duration(*seconds)*time.Second)
 		c.stop()
 
 		result, info := porcupine.CheckOperationsVerbose(kv.Model, h.operations, 2*time.Minute)
-		fmt.Printf("round %2d: %2d servers killed, %2d network cuts, %5d operations (%d without an answer): %s\n",
-			round, c.kills, c.cuts, len(h.operations), h.unknown, result)
-		kills, cuts, operations = kills+c.kills, cuts+c.cuts, operations+len(h.operations)
+		fmt.Printf("round %2d: %2d servers killed, %2d network cuts, %2d snapshots sent, %5d operations (%d without an answer): %s\n",
+			round, c.kills, c.cuts, c.snapshots(), len(h.operations), h.unknown, result)
+		kills, cuts, snapshots, operations = kills+c.kills, cuts+c.cuts, snapshots+c.snapshots(), operations+len(h.operations)
 		switch result {
 		case porcupine.Illegal:
 			const picture = "chaos-failure.html"
@@ -61,7 +62,8 @@ func main() {
 			undecided++ // too many possible orders to try all of them in time
 		}
 	}
-	fmt.Printf("\n%d servers killed, %d network cuts, %d operations checked, 0 wrong answers\n", kills, cuts, operations)
+	fmt.Printf("\n%d servers killed, %d network cuts, %d snapshots sent to servers that were behind\n", kills, cuts, snapshots)
+	fmt.Printf("%d operations checked, 0 wrong answers\n", operations)
 	if undecided > 0 {
 		fmt.Printf("%d of %d rounds took too long to check, so they prove nothing\n", undecided, *rounds)
 	}

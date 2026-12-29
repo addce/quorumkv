@@ -5,15 +5,17 @@ import (
 	"testing"
 )
 
+func newNodeWithDisk(id int, disk Disk, peers ...int) *Node {
+	return New(Config{ID: id, Peers: peers, ElectionTicks: 10, HeartbeatTicks: 2, Rand: func(int) int { return 0 }}, disk)
+}
+
 func newNode(id int, saved HardState, peers ...int) *Node {
-	return New(Config{ID: id, Peers: peers, ElectionTicks: 10, HeartbeatTicks: 2, Rand: func(int) int { return 0 }}, saved, nil)
+	return newNodeWithDisk(id, Disk{State: saved}, peers...)
 }
 
 // newNodeWithLog starts a node whose log has one entry for each of the given terms.
 func newNodeWithLog(id int, term uint64, entryTerms []uint64, peers ...int) *Node {
-	n := New(Config{ID: id, Peers: peers, ElectionTicks: 10, HeartbeatTicks: 2, Rand: func(int) int { return 0 }},
-		HardState{Term: term}, logOf(entryTerms...))
-	return n
+	return newNodeWithDisk(id, Disk{State: HardState{Term: term}, Entries: logOf(entryTerms...)}, peers...)
 }
 
 // settle does what the node wants, with a disk that is done at once. It returns the last state
@@ -42,7 +44,7 @@ func logOf(terms ...uint64) []Entry {
 
 func termsOf(n *Node) []uint64 {
 	var terms []uint64
-	for _, e := range n.entries(1, n.lastIndex()) {
+	for _, e := range n.log[1:] {
 		terms = append(terms, e.Term)
 	}
 	return terms
@@ -191,6 +193,7 @@ func TestRandomFailures(t *testing.T) {
 		c := newCluster(t, size, seed)
 		c.dropRate = c.random.Float64() * 0.4
 		c.slowest = c.random.IntN(20)
+		c.compact = c.random.IntN(2) * (1 + c.random.IntN(20))
 		for range 40 {
 			id := 1 + c.random.IntN(size)
 			switch c.random.IntN(5) {
@@ -501,5 +504,147 @@ func TestReplacedEntryIsNotOnTheDisk(t *testing.T) {
 	n.Step(Message{Type: Append, From: 2, To: 1, Term: 3, PrevIndex: 2, PrevTerm: 1, Entries: []Entry{{Index: 3, Term: 3}}})
 	if match := n.Ready().Messages[0].Match; match != 2 {
 		t.Fatalf("match = %d; want 2", match)
+	}
+}
+
+// A node that was away gets a snapshot, because the leader has dropped the entries it needs.
+func TestLateNodeGetsASnapshot(t *testing.T) {
+	for seed := range uint64(100) {
+		c := newCluster(t, 3, seed)
+		c.compact = 10
+		c.mustAgree(200)
+		late := c.mustElect(200).ID()%3 + 1
+		c.crash(late)
+		for range 100 {
+			c.propose()
+			c.run(1)
+		}
+		c.run(50)
+		if start := c.leader().log[0].Index; start < 50 {
+			t.Fatalf("seed %d: after 100 changes the leader's log still starts after entry %d", seed, start)
+		}
+		c.start(late)
+		c.mustAgree(300)
+		if c.installed == 0 {
+			t.Fatalf("seed %d: the late node has all changes, but it never got a snapshot", seed)
+		}
+	}
+}
+
+// The leader sends the snapshot once and then waits. It must not send it again with every
+// heartbeat, because it can be large.
+func TestSnapshotIsSentOnce(t *testing.T) {
+	n := newNodeWithDisk(1, Disk{
+		State:    HardState{Term: 1},
+		Snapshot: Snapshot{Index: 5, Term: 1},
+		Start:    Entry{Index: 5, Term: 1},
+	}, 2, 3)
+	for range 10 {
+		n.Tick()
+	}
+	settle(n)
+	n.Step(Message{Type: VoteReply, From: 2, To: 1, Term: 2, OK: true})
+	count := func(ticks int) (snapshots, entries int) {
+		for range ticks {
+			n.Tick()
+			n.Propose([]byte("x"))
+			_, _, messages := settle(n)
+			for _, m := range messages {
+				if m.To != 3 {
+					continue
+				}
+				if m.Type == InstallSnapshot {
+					snapshots++
+				}
+				entries += len(m.Entries)
+				// Node 3 is empty, so it refuses everything.
+				n.Step(Message{Type: AppendReply, From: 3, To: 1, Term: 2, Match: 0})
+			}
+		}
+		return snapshots, entries
+	}
+	count(1) // the first refusal
+	if snapshots, entries := count(50); snapshots != 1 || entries != 0 {
+		t.Errorf("in 50 ticks, %d snapshots and %d entries went to node 3; want 1 snapshot and nothing else", snapshots, entries)
+	}
+	if snapshots, _ := count(100); snapshots != 1 {
+		t.Errorf("in 100 more ticks, %d snapshots went to node 3; want 1, in case the first was lost", snapshots)
+	}
+	n.Step(Message{Type: AppendReply, From: 3, To: 1, Term: 2, OK: true, Match: 5})
+	settle(n)
+	if n.wait[3] != 0 || n.next[3] != n.lastIndex()+1 {
+		t.Errorf("node 3 has the snapshot, but the leader does not send it the entries after it")
+	}
+}
+
+// What a node does with a snapshot from its leader depends on its log.
+func TestInstallSnapshot(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		index, term     uint64
+		wantLog         []uint64 // terms of the entries after the snapshot
+		wantStart       uint64
+		installed       bool
+		match, matchEnd uint64 // before and after the disk is done
+	}{
+		{"log is too short", 9, 3, nil, 9, true, 0, 9},
+		{"entry is from an old leader", 3, 3, nil, 3, true, 0, 3},
+		{"entry is already here", 2, 1, []uint64{1, 1, 2}, 0, false, 2, 2},
+	} {
+		n := newNodeWithLog(1, 3, []uint64{1, 1, 2}, 2, 3)
+		n.Step(Message{Type: InstallSnapshot, From: 2, To: 1, Term: 3, PrevIndex: test.index, PrevTerm: test.term})
+		r := n.Ready()
+		if (r.Snapshot != nil) != test.installed || n.log[0].Index != test.wantStart || !slices.Equal(termsOf(n), test.wantLog) {
+			t.Errorf("%s: installed=%v, log %v after %d; want %v, %v after %d", test.name,
+				r.Snapshot != nil, termsOf(n), n.log[0].Index, test.installed, test.wantLog, test.wantStart)
+		}
+		if r.Messages[0].Match != test.match {
+			t.Errorf("%s: confirmed %d before the snapshot is on the disk; want %d", test.name, r.Messages[0].Match, test.match)
+		}
+		n.Saved(r)
+		if n.confirmed != test.matchEnd || n.committed != test.index {
+			t.Errorf("%s: confirmed %d, committed %d; want %d, %d", test.name, n.confirmed, n.committed, test.matchEnd, test.index)
+		}
+	}
+}
+
+// The node crashed after it saved a snapshot, but before it shortened its log.
+func TestRestartWithASnapshotAndAnOldLog(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		index, term uint64
+		want        []uint64
+	}{
+		{"the log goes on after the snapshot", 2, 1, []uint64{2}},
+		{"the log ends before the snapshot", 7, 2, nil},
+		{"the log is from an old leader", 2, 2, nil},
+	} {
+		n := newNodeWithDisk(1, Disk{
+			State:    HardState{Term: 3},
+			Snapshot: Snapshot{Index: test.index, Term: test.term},
+			Entries:  logOf(1, 1, 2),
+		}, 2, 3)
+		r := n.Ready()
+		if n.committed != test.index || !slices.Equal(termsOf(n), test.want) {
+			t.Errorf("%s: committed %d, log %v; want %d, %v", test.name, n.committed, termsOf(n), test.index, test.want)
+		}
+		if !r.Rewrite || r.Start.Index != test.index || len(r.Entries) != len(test.want) {
+			t.Errorf("%s: the log file must be written again: %+v", test.name, r)
+		}
+	}
+}
+
+// The disk is still busy with entries of an old leader when a snapshot replaces them.
+func TestSaveBeforeASnapshotDoesNotCount(t *testing.T) {
+	n := newNode(1, HardState{}, 2, 3)
+	n.Step(Message{Type: Append, From: 2, To: 1, Term: 1, Entries: logOf(1, 1, 1, 1)})
+	entries := n.Ready()
+	n.Step(Message{Type: InstallSnapshot, From: 3, To: 1, Term: 2, PrevIndex: 3, PrevTerm: 2})
+	snapshot := n.Ready()
+	if n.Saved(entries); n.onDisk != 0 {
+		t.Fatalf("entries up to %d count as saved, but they were wrong", n.onDisk)
+	}
+	if n.Saved(snapshot); n.onDisk != 3 {
+		t.Fatalf("onDisk = %d; want 3, the end of the snapshot", n.onDisk)
 	}
 }

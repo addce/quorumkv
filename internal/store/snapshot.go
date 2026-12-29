@@ -26,16 +26,7 @@ func (s *Store) saveSnapshot() error {
 		os.Remove(temp)
 		return err
 	}
-	if err := os.Rename(temp, s.snapshotPath()); err != nil {
-		return err
-	}
-	// The new name is part of the directory, which needs its own flush.
-	dir, err := os.Open(s.dir)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	if err := dir.Sync(); err != nil {
+	if err := wal.Rename(temp, s.snapshotPath()); err != nil {
 		return err
 	}
 	return s.log.Reset()

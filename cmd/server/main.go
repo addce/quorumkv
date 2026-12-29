@@ -32,7 +32,7 @@ func main() {
 	cluster := flag.String("cluster", "", "addresses of all servers, separated by commas, the same list for each of them")
 	dir := flag.String("data", "data", "folder for the log and the snapshot; each server needs its own")
 	fsync := flag.Bool("fsync", true, "wait for the disk on every write; false is faster but can lose data in a power failure")
-	snapshotBytes := flag.Int64("snapshot-bytes", 64<<20, "log size that triggers a snapshot, for a server alone")
+	snapshotBytes := flag.Int64("snapshot-bytes", 64<<20, "log size that triggers a snapshot")
 	flag.Parse()
 
 	var handler http.Handler
@@ -51,7 +51,7 @@ func main() {
 		for i, a := range strings.Split(*cluster, ",") {
 			addrs[i+1] = strings.TrimSpace(a)
 		}
-		r, err := replica.Open(replica.Options{ID: *id, Addrs: addrs, Dir: *dir, NoFsync: !*fsync})
+		r, err := replica.Open(replica.Options{ID: *id, Addrs: addrs, Dir: *dir, NoFsync: !*fsync, SnapshotBytes: *snapshotBytes})
 		if err != nil {
 			log.Fatal(err)
 		}
