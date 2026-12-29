@@ -1,9 +1,11 @@
 package wal
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -70,7 +72,8 @@ func TestFileCutAtEveryByte(t *testing.T) {
 			t.Fatal(err)
 		}
 		log, got, dropped := open(t, path)
-		if !slices.Equal(got, words[:complete]) || dropped != int64(cut)-ends[complete] {
+		damaged := bytes.TrimRight(whole[ends[complete]:cut], "\x00") // zeros at the end count as reserved space
+		if !slices.Equal(got, words[:complete]) || dropped != int64(len(damaged)) {
 			t.Fatalf("cut at %d: got %q, dropped %d", cut, got, dropped)
 		}
 		if err := log.Append([]byte("new")); err != nil {
@@ -87,9 +90,9 @@ func TestDamagedAndZeroEndings(t *testing.T) {
 	good := AppendRecord(nil, []byte("good"))
 	bad := AppendRecord(nil, []byte("bad"))
 	bad[len(bad)-1] ^= 1 // one flipped bit
-	for name, ending := range map[string][]byte{"flipped bit": bad, "zeros": make([]byte, 64)} {
+	for name, ending := range map[string][]byte{"flipped bit": bad, "zeros": nil} {
 		path := filepath.Join(t.TempDir(), "log")
-		if err := os.WriteFile(path, append(slices.Clone(good), ending...), 0o644); err != nil {
+		if err := os.WriteFile(path, slices.Concat(good, ending, make([]byte, 64)), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if _, got, dropped := open(t, path); !slices.Equal(got, []string{"good"}) || dropped != int64(len(ending)) {
@@ -104,5 +107,44 @@ func TestOnlyOneServerPerFile(t *testing.T) {
 	defer log.Close()
 	if _, _, err := Open(path, true, nil); err == nil || !strings.Contains(err.Error(), "in use") {
 		t.Fatalf("second Open: %v", err)
+	}
+}
+
+// While the log is open, its file has space for more records. After kill -9 that space is still
+// there, and Open must find the end of the records in front of it.
+func TestReservedSpace(t *testing.T) {
+	dir := t.TempDir()
+	path, crashed := filepath.Join(dir, "log"), filepath.Join(dir, "crashed")
+	log, _, _ := open(t, path)
+	if err := log.Append([]byte("one"), []byte("two")); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.ReadFile(path) // what a crash would leave
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "linux" && int64(len(file)) < log.Size()+reserveBytes {
+		t.Errorf("the file has %d bytes; want at least %d more than the %d of its records", len(file), reserveBytes, log.Size())
+	}
+	if err := os.WriteFile(crashed, file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	again, got, dropped := open(t, crashed)
+	if !slices.Equal(got, []string{"one", "two"}) || dropped != 0 {
+		t.Fatalf("after a crash: got %q, dropped %d", got, dropped)
+	}
+	big := strings.Repeat("x", reserveBytes) // needs more space than there is
+	for _, text := range []string{"three", big, "four"} {
+		if err := again.Append([]byte(text)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	size := again.Size()
+	again.Close()
+	if info, err := os.Stat(crashed); err != nil || info.Size() != size {
+		t.Errorf("after Close the file has %d bytes; want %d, only the records", info.Size(), size)
+	}
+	if _, got, _ := open(t, crashed); !slices.Equal(got, []string{"one", "two", "three", big, "four"}) {
+		t.Errorf("after a normal end: got %d records; want 5", len(got))
 	}
 }

@@ -353,7 +353,8 @@ func (r *Replica) startSnapshot() {
 	go func() {
 		defer r.background.Done()
 		s.Data = encodeData(data)
-		// When the loop gets this message, it drops the old log entries.
+		// First save, then tell the loop, which shortens the log. After a crash in between, the old
+		// log still has everything.
 		err := r.disk.saveSnapshot(s)
 		r.snapshots <- snapshotSaved{s, err}
 	}()

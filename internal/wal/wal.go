@@ -6,9 +6,14 @@
 //
 // If the machine stops in the middle of a write, the last record is incomplete or damaged.
 // Open notices that by the length and the checksum, and cuts it off.
+//
+// The file is longer than its records. The log reserves space in advance, because a flush takes about
+// half as long when the file does not grow with every record. The reserved space is all zeros, which
+// Open does not take for a record.
 package wal
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -19,17 +24,22 @@ import (
 	"syscall"
 )
 
-const headerSize = 8
+const (
+	headerSize   = 8
+	reserveBytes = 16 << 20
+)
 
 type Log struct {
-	file   *os.File
-	size   int64
-	fsync  bool
-	failed error // set after the first failed write; the log accepts nothing after that
+	file     *os.File
+	size     int64 // of the records
+	reserved int64 // the file has space up to here
+	fsync    bool
+	failed   error // set after the first failed write; the log accepts nothing after that
 }
 
 // Open reads the log at path, calls each for every complete record in order, and returns the log
-// ready for new records. dropped is the number of damaged bytes it removed from the end.
+// ready for new records. dropped is the number of damaged bytes it removed from the end, without
+// the reserved space.
 // With fsync false, Append is faster, but a power failure can lose the latest records.
 func Open(path string, fsync bool, each func(payload []byte) error) (log *Log, dropped int64, err error) {
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
@@ -74,7 +84,8 @@ func Open(path string, fsync bool, each func(payload []byte) error) (log *Log, d
 	if _, err := file.Seek(size, io.SeekStart); err != nil {
 		return nil, 0, err
 	}
-	return &Log{file: file, size: size, fsync: fsync}, int64(len(rest)), nil
+	dropped = int64(len(bytes.TrimRight(rest, "\x00")))
+	return &Log{file: file, size: size, fsync: fsync}, dropped, nil
 }
 
 // next splits the first record off data. ok is false if data does not start with a complete, undamaged record.
@@ -106,6 +117,24 @@ func AppendRecord(buf, payload []byte) []byte {
 
 // Append writes all payloads with one disk flush. When it returns nil, they survive a crash.
 func (l *Log) Append(payloads ...[]byte) error {
+	if l.fsync && l.size+recordBytes(payloads) > l.reserved {
+		// If the file system cannot do this, the file just grows with every record.
+		length := reserveBytes + recordBytes(payloads)
+		reserve(l.file, l.size, length)
+		l.reserved = l.size + length
+	}
+	return l.write(payloads...)
+}
+
+func recordBytes(payloads [][]byte) int64 {
+	n := 0
+	for _, p := range payloads {
+		n += headerSize + len(p)
+	}
+	return int64(n)
+}
+
+func (l *Log) write(payloads ...[]byte) error {
 	if l.failed != nil {
 		return l.failed
 	}
@@ -118,11 +147,11 @@ func (l *Log) Append(payloads ...[]byte) error {
 	}
 	_, err := l.file.Write(buf)
 	if err == nil && l.fsync {
-		// Write only hands the data to the operating system. Sync waits until it is on the disk.
-		err = l.file.Sync()
+		// Write only hands the data to the operating system. flush waits until it is on the disk.
+		err = flush(l.file)
 	}
 	if err != nil {
-		// Nobody knows how much reached the disk, and a second Sync could wrongly report success.
+		// Nobody knows how much reached the disk, and a second flush could wrongly report success.
 		l.failed = fmt.Errorf("wal: write failed, restart the server: %w", err)
 		return l.failed
 	}
@@ -141,7 +170,7 @@ func Create(path string, fsync bool, payloads ...[]byte) (*Log, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = log.Append(payloads...); err == nil {
+	if err = log.write(payloads...); err == nil {
 		err = Rename(temp, path)
 	}
 	if err != nil {
@@ -182,14 +211,20 @@ func (l *Log) Reset() error {
 		l.failed = fmt.Errorf("wal: reset failed, restart the server: %w", err)
 		return l.failed
 	}
-	l.size = 0
+	l.size, l.reserved = 0, 0
 	return nil
 }
 
 // Size is the number of bytes in the log.
 func (l *Log) Size() int64 { return l.size }
 
-func (l *Log) Close() error { return l.file.Close() }
+// Close also gives back the reserved space. After a crash, Open does that.
+func (l *Log) Close() error {
+	if l.reserved > 0 && l.failed == nil {
+		l.file.Truncate(l.size)
+	}
+	return l.file.Close()
+}
 
 // ReadRecord reads one record from r. Unlike Open, it treats any damage as an error.
 func ReadRecord(r io.Reader) ([]byte, error) {

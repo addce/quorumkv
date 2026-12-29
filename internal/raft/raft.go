@@ -480,6 +480,8 @@ func (n *Node) appendToOwnLog(data []byte) {
 // sendAppend sends a follower the entries it does not have yet. With none, it is a heartbeat.
 func (n *Node) sendAppend(peer int) {
 	if start := n.log[0].Index; n.next[peer] <= start {
+		// The follower needs entries that are not in the log any more. The snapshot can take a while,
+		// so until the follower has it, or for some time, send only heartbeats.
 		if n.wait[peer] == 0 {
 			n.send(Message{
 				Type: InstallSnapshot, To: peer,
