@@ -11,7 +11,7 @@ It keeps the same data on several machines with the Raft consensus algorithm, so
 - [x] Raft leader election, tested in a simulated network
 - [x] Raft log replication, tested in a simulated network
 - [x] Three real servers, with reads that are never out of date
-- [ ] Fault tests: kill nodes and cut the network, then check every read and write with Porcupine
+- [x] Fault tests: kill servers and cut the network, and check every answer with Porcupine
 - [ ] Shared rate limits and cache for [H-1B Job Copilot](https://github.com/addce/h1b-copilot)
 - [ ] Comparison with etcd
 
@@ -37,16 +37,27 @@ One of the servers is the leader. It writes a change to its log and sends it to 
 
 `internal/raft` has no clock, network or disk of its own. It only reacts to ticks and messages. So the tests can run it in a simulated network that crashes nodes, cuts connections, and loses and reorders messages. After every single step they check three rules: no term has two leaders, all nodes apply the same changes in the same order, and no read misses an earlier write. A failed run prints its seed, and the same seed repeats it exactly.
 
+## How the real servers are tested
+
+`make chaos` starts three server processes and ten clients. While the clients read and write, it kills servers with `kill -9` and cuts the network between them, sometimes in one direction only. It records every operation. Then [Porcupine](https://github.com/anishathalye/porcupine) checks that the answers are linearizable: there must be one order of all operations that explains every answer, and it must respect real time. A lost write, an old value or a read that goes back would break that.
+
+I tested the test as well, by planting five bugs, such as a leader that answers reads without asking the others. It found all five within two rounds.
+
 ## Performance
 
-Writes of 100 bytes, each one flushed to disk before the answer. Measured on a laptop with WSL 2.
+Values of 100 bytes, every write flushed to disk before the answer, 5 seconds each. Everything ran on one laptop with WSL 2, so the three servers shared one disk.
 
-| Clients | Writes per second | p50 | p99 |
-|---|---|---|---|
-| 1 | 220 | 4.4 ms | 8.0 ms |
-| 50 | 5,637 | 8.2 ms | 19.7 ms |
+| Servers | Clients | Work | Requests per second | p50 | p99 |
+|---|---|---|---|---|---|
+| 1 | 1 | writes | 220 | 4.4 ms | 8.0 ms |
+| 1 | 50 | writes | 5,637 | 8.2 ms | 19.7 ms |
+| 3 | 1 | writes | 87 | 10.3 ms | 26.1 ms |
+| 3 | 50 | writes | 1,832 | 25.3 ms | 55.1 ms |
+| 3 | 50 | 90% reads | 2,793 | 18.3 ms | 30.0 ms |
 
-One flush takes about 4 ms, so one client cannot get far. Fifty clients share the flushes and get 25 times as much done.
+One flush takes about 4 ms, so one client cannot get far. Fifty clients share the flushes.
+
+**When the leader dies**, writes work again after 170 ms (median of 20 crashes, longest 252 ms). No confirmed write was lost.
 
 ## Try it
 
@@ -69,6 +80,7 @@ make status    # in a second terminal: who is the leader?
 curl -L -X PUT -d Madison localhost:8101/kv/city
 curl -L localhost:8103/kv/city
 make failover  # kill the leader again and again, and measure how long that hurts
+make chaos     # kill servers, cut the network, and check every answer
 ```
 
 ## Limits

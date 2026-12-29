@@ -1,4 +1,4 @@
-.PHONY: test run bench crash cluster status failover
+.PHONY: test run bench crash cluster status failover chaos
 
 # -race makes Go report two goroutines touching the same data without a lock. It is slow, so the
 # 1000 random runs of internal/raft, which has no goroutines, follow without it.
@@ -27,3 +27,7 @@ status:
 # Kills the leader again and again, and measures how long until writes work again.
 failover:
 	go run ./cmd/failover $(ARGS)
+
+# Kills servers and cuts the network while clients work, and checks every answer.
+chaos:
+	go run ./cmd/chaos $(ARGS)
