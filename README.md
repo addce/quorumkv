@@ -8,8 +8,9 @@ It keeps the same data on several machines with the Raft consensus algorithm, so
 
 - [x] One node in memory, HTTP API, load generator
 - [x] Write-ahead log and snapshots: survive a crash
-- [ ] Raft leader election
+- [x] Raft leader election, tested in a simulated network
 - [ ] Raft log replication
+- [ ] Three real servers
 - [ ] Fault tests: kill nodes and cut the network, then check every read and write with Porcupine
 - [ ] Shared rate limits and cache for [H-1B Job Copilot](https://github.com/addce/h1b-copilot)
 - [ ] Comparison with etcd
@@ -23,6 +24,21 @@ It keeps the same data on several machines with the Raft consensus algorithm, so
 Waiting for the disk is slow, so all clients that wait at the same moment share one flush. When the log gets long, the server saves all data as a snapshot and starts an empty log.
 
 `make crash` kills the server again and again while 20 clients write to it, and checks that no confirmed write is lost.
+
+## How a leader is elected
+
+`internal/raft` has no clock, network or disk of its own. It only reacts to ticks and messages. So the tests can run it in a simulated network that crashes nodes, cuts connections, and loses and reorders messages. After every single step they check that no term has two leaders. A failed run prints its seed, and the same seed repeats it exactly.
+
+## Performance
+
+Writes of 100 bytes, each one flushed to disk before the answer. Measured on a laptop with WSL 2.
+
+| Clients | Writes per second | p50 | p99 |
+|---|---|---|---|
+| 1 | 220 | 4.4 ms | 8.0 ms |
+| 50 | 5,637 | 8.2 ms | 19.7 ms |
+
+One flush takes about 4 ms, so one client cannot get far. Fifty clients share the flushes and get 25 times as much done.
 
 ## Try it
 
